@@ -147,14 +147,110 @@ function parseArguments(raw: string): Record<string, unknown> {
   }
 }
 
-/** True when any message carries a retained (non-offloaded) image block. */
+/**
+ * True when any message carries an image block, including one the surface has
+ * already offloaded.
+ *
+ * Mirrors `@deepseek-ai/dsh-llm`'s `contentHasImage`: an offloaded occurrence
+ * is still an image block, and every route must project it to placeholder text
+ * rather than treat the history as image-free. Treating offloaded blocks as
+ * "no image" is what made an all-offloaded history fall into the text path,
+ * which cannot represent them.
+ */
 export function contentHasImage(messages: readonly HarnessMessage[]): boolean {
+  for (const message of messages) {
+    for (const block of message.content) {
+      if (block.type === 'image') return true
+    }
+  }
+  return false
+}
+
+/**
+ * True when any message carries a retained (non-offloaded) image block, i.e.
+ * an occurrence whose bytes must be read from the attachment service.
+ *
+ * Offloaded occurrences need no bytes — they become placeholder text — so a
+ * history containing only offloaded images can be served without that service.
+ */
+export function contentHasRetainedImage(messages: readonly HarnessMessage[]): boolean {
   for (const message of messages) {
     for (const block of message.content) {
       if (block.type === 'image' && (block as { offloaded?: unknown }).offloaded !== true) return true
     }
   }
   return false
+}
+
+/**
+ * Identity of one durable image reference, rendered the way the harness does.
+ *
+ * Mirrors `imageIdentity` in `@deepseek-ai/dsh-llm`'s `content.ts` so a
+ * placeholder this plugin writes reads exactly like one the host writes.
+ */
+function imageIdentity(ref: ImageAttachmentRef): string {
+  return ref.name === undefined ? String(ref.attachmentId) : `${JSON.stringify(ref.name)} (${ref.attachmentId})`
+}
+
+/**
+ * Placeholder text for one offloaded image occurrence.
+ *
+ * Mirrors `offloadedImageText(ref)` from `@deepseek-ai/dsh-llm`'s `content.ts`
+ * (called without a resolved access path, which is the only form available to
+ * a route that has no attachment service). Kept local because this plugin
+ * deliberately imports no `@deepseek-ai/*` package — see `src/homeDir.ts`.
+ */
+export function offloadedImageText(ref: ImageAttachmentRef): string {
+  const identity = `image omitted to fit request image limits; ${imageIdentity(ref)}.`
+  return `[${identity} No local normalized image path is available; ask the user to attach it again if needed.]`
+}
+
+/** One block list with every offloaded image occurrence replaced by its placeholder. */
+function projectOffloadedBlocks(blocks: HarnessBlock[]): HarnessBlock[] {
+  let next: HarnessBlock[] | undefined
+  for (const [index, block] of blocks.entries()) {
+    if (block.type === 'image' && (block as { offloaded?: unknown }).offloaded === true) {
+      const image = block as Extract<HarnessBlock, { type: 'image' }>
+      next ??= blocks.slice(0, index)
+      next.push({ type: 'text', text: offloadedImageText(image.attachment) })
+      continue
+    }
+    if (block.type === 'tool-result') {
+      const result = block as Extract<HarnessBlock, { type: 'tool-result' }>
+      const content = projectOffloadedBlocks(result.content)
+      if (content !== result.content) {
+        next ??= blocks.slice(0, index)
+        next.push({ ...result, content })
+        continue
+      }
+    }
+    next?.push(block)
+  }
+  return next ?? blocks
+}
+
+/**
+ * Replace every offloaded image occurrence in the request history with its
+ * placeholder text, leaving retained occurrences untouched.
+ *
+ * Mirrors `projectOffloadedImages` from `@deepseek-ai/dsh-llm`'s `content.ts`:
+ * an offloaded occurrence is a durable surface fact, so every route renders the
+ * same placeholder instead of pretending the history carries no image. Kept
+ * local for the same reason as {@link offloadedImageText}.
+ *
+ * @param messages - request history carrying the surface's `offloaded` marks.
+ * @returns the original list when nothing is offloaded, otherwise shallow
+ *   message copies with placeholder text in place of the omitted images.
+ */
+export function projectOffloadedImages(messages: readonly HarnessMessage[]): readonly HarnessMessage[] {
+  let next: HarnessMessage[] | undefined
+  for (const [index, message] of messages.entries()) {
+    const content = projectOffloadedBlocks(message.content)
+    if (content === message.content) continue
+    next ??= messages.slice(0, index)
+    next.push({ ...message, content })
+  }
+  return next ?? messages
 }
 
 /** Request target for one attachment: fit within the pixel budget, cap bytes. */
@@ -170,11 +266,6 @@ export function requestImageTarget(ref: ImageAttachmentRef): { width: number; he
 function imageHandleText(ref: ImageAttachmentRef, version: RequestImageVersion): string {
   const name = ref.name ?? `attachment ${String(ref.attachmentId).slice(0, 12)}`
   return `Image ${name}; request preview ${version.width}x${version.height}px.`
-}
-
-function offloadedImageText(ref: ImageAttachmentRef): string {
-  const name = ref.name ?? `attachment ${String(ref.attachmentId).slice(0, 12)}`
-  return `[image omitted (offloaded); ${name}]`
 }
 
 function toBase64(data: Uint8Array): string {
@@ -319,8 +410,12 @@ function assistantApiFor(options: HarnessGenerateOptions, entryEndpoints: readon
 }
 
 /**
- * Text-only conversion (no image bytes needed). Images without resolved
- * bytes cannot be sent — callers must route image-bearing requests through
+ * Text-only conversion (no image bytes needed).
+ *
+ * Offloaded image occurrences carry no bytes to resolve: they are a durable
+ * surface fact and become placeholder text, exactly as they do on the
+ * image-aware path. A retained image still needs the attachment service, so
+ * callers must route a request carrying one through
  * `toPiContextWithImages` instead.
  */
 export function toPiContext(options: HarnessGenerateOptions, entryEndpoints: readonly string[] = []): PiContext {
@@ -328,7 +423,7 @@ export function toPiContext(options: HarnessGenerateOptions, entryEndpoints: rea
   const assistantApi = assistantApiFor(options, entryEndpoints)
   const toolNames = new Map<string, string>()
   const messages: PiMessage[] = []
-  for (const message of options.messages) {
+  for (const message of projectOffloadedImages(options.messages)) {
     if (message.role === 'system') {
       const text = flattenText(message)
       if (text.length > 0) messages.push({ role: 'user', content: text, timestamp: 0 })
@@ -357,6 +452,8 @@ export function toPiContext(options: HarnessGenerateOptions, entryEndpoints: rea
     }
     for (const block of message.content) {
       if (block.type === 'image') {
+        // Only a retained occurrence reaches here: projectOffloadedImages has
+        // already replaced every offloaded one with placeholder text.
         throw new Error('dsh-magpie-connect: image input requires the attachment service (use toPiContextWithImages)')
       }
       if (block.type === 'file') {

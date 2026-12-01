@@ -10,6 +10,7 @@ import {
 import { toStreamChunks, type HarnessChunk, type PiEvent } from './events.ts'
 import {
   contentHasImage,
+  contentHasRetainedImage,
   toPiContext,
   toPiContextWithImages,
   type AttachmentStore,
@@ -407,11 +408,15 @@ export class MagpieAdapter {
   async *stream(options: HarnessGenerateOptions): AsyncGenerator<HarnessChunk> {
     const baseUrl = this.#requireBaseUrl()
     const endpoints = this.#catalog.getEntry?.(options.model)?.nativeEndpoints ?? []
+    // An offloaded occurrence is still an image block, so `hasImage` must see
+    // it: the history is not image-free just because the surface dropped the
+    // bytes. Only a retained occurrence, though, needs the attachment service
+    // — offloaded ones become placeholder text and can be served without it.
     const hasImage = contentHasImage(options.messages)
     if (hasImage && !(this.#catalog.supportsImage?.(options.model) ?? false)) {
       throw new Error(`dsh-magpie-connect: model "${options.model}" does not accept image input`)
     }
-    const context = hasImage
+    const context = hasImage && contentHasRetainedImage(options.messages)
       ? await this.#imageContext(options, endpoints)
       : toPiContext(options, endpoints)
     const model = toPiModel(this.#providerId, baseUrl, options.model, this.#catalog)
