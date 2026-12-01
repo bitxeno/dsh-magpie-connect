@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   contentHasImage,
+  contentHasRetainedImage,
   requestImageTarget,
   toPiContext,
   toPiContextWithImages,
@@ -91,15 +92,23 @@ test('assistant images cannot be replayed', () => {
   )
 })
 
-test('text-only conversion refuses image blocks without resolved bytes', () => {
-  assert.throws(() => toPiContext(options({ messages: [imageMessage()] })), /attachment service/)
-})
-
-test('contentHasImage detects retained images and ignores offloaded ones', () => {
+test('contentHasImage counts offloaded images as image blocks', () => {
   assert.equal(contentHasImage([imageMessage()]), true)
   assert.equal(contentHasImage([{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]), false)
+  // An offloaded occurrence is still an image block: the history is not
+  // image-free just because the surface dropped the bytes.
   assert.equal(
     contentHasImage([
+      { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'x', mediaType: 'image/png', bytes: 1, width: 1, height: 1 }, offloaded: true }] },
+    ]),
+    true,
+  )
+})
+
+test('contentHasRetainedImage ignores offloaded occurrences', () => {
+  assert.equal(contentHasRetainedImage([imageMessage()]), true)
+  assert.equal(
+    contentHasRetainedImage([
       { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'x', mediaType: 'image/png', bytes: 1, width: 1, height: 1 }, offloaded: true }] },
     ]),
     false,
@@ -142,7 +151,61 @@ test('offloaded images degrade to placeholder text', async () => {
     fakeAttachments,
   )
   const user = context.messages[0] as { content: unknown }
-  assert.deepEqual(user.content, '[image omitted (offloaded); attachment x]')
+  assert.deepEqual(user.content, '[image omitted to fit request image limits; x. No local normalized image path is available; ask the user to attach it again if needed.]')
+})
+
+test('offloaded-only history converts to text without the attachment service', () => {
+  // The regression: `contentHasImage` sees the offloaded block, but there are
+  // no bytes to read, so the text path must serve it as placeholder text
+  // instead of throwing "image input requires the attachment service".
+  const context = toPiContext(
+    options({
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'what was in that picture?' },
+            { type: 'image', attachment: { attachmentId: 'sha256:abc', mediaType: 'image/png', bytes: 100, width: 800, height: 600, name: 'shot.png' }, offloaded: true },
+          ],
+        },
+      ],
+    }),
+  )
+  const user = context.messages[0] as { content: unknown }
+  assert.equal(typeof user.content, 'string')
+  assert.match(user.content as string, /what was in that picture\?/)
+  assert.match(user.content as string, /image omitted to fit request image limits/)
+  assert.match(user.content as string, /shot\.png/)
+})
+
+test('offloaded images inside tool results become placeholder text on the text path', () => {
+  const context = toPiContext(
+    options({
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'tool-result',
+              toolCallId: 'call_1',
+              content: [
+                { type: 'text', text: 'screenshot taken' },
+                { type: 'image', attachment: { attachmentId: 'sha256:def', mediaType: 'image/png', bytes: 10, width: 4, height: 4 }, offloaded: true },
+              ],
+            },
+          ],
+        },
+      ],
+    }),
+  )
+  const toolResult = context.messages[0] as { content: Array<{ type: string; text: string }> }
+  const text = toolResult.content[0]?.text ?? ''
+  assert.match(text, /screenshot taken/)
+  assert.match(text, /image omitted to fit request image limits/)
+})
+
+test('a retained image still requires the attachment service on the text path', () => {
+  assert.throws(() => toPiContext(options({ messages: [imageMessage()] })), /attachment service/)
 })
 
 test('tools pass through and empty tool lists are omitted', () => {

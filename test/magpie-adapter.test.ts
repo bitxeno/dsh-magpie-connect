@@ -435,6 +435,51 @@ test('image input on a text-only model is rejected before the wire', async () =>
   )
 })
 
+test('an offloaded-only image history streams as text without the attachment service', async () => {
+  // Regression: the surface had offloaded every image, so no bytes needed
+  // reading, but the plugin used to treat that history as image-free and then
+  // throw on the image block in the text path. It must serve it as placeholder
+  // text and reach the wire with no attachment service mounted.
+  const seen: SeenCall[] = []
+  const catalog = catalogStub({ img: { image: true, reasoning: false } })
+  const adapter = testAdapter(catalog, {
+    providerOverride: cannedProvider([textLeg('still here', 'stop')], seen),
+    resolveAttachments: () => undefined,
+  })
+  const chunks = await collectChunks(
+    adapter,
+    streamOptions({
+      model: 'img',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'what did that screenshot show?' },
+            { type: 'image', attachment: { attachmentId: 'sha256:abc', mediaType: 'image/png', bytes: 100, width: 800, height: 600 }, offloaded: true },
+          ],
+        },
+      ],
+    }),
+  )
+  assert.deepEqual((finishOf(chunks) as { reason: unknown }).reason, { kind: 'stop' })
+  assert.equal(seen.length, 1)
+})
+
+test('an offloaded-only image history is rejected on a text-only model', async () => {
+  // Capability gating still applies: an image block is an image block even
+  // when its bytes were offloaded, so a text-only route must not accept it.
+  const adapter = testAdapter(textCatalog, { providerOverride: cannedProvider([textLeg('hi', 'stop')]) })
+  await assert.rejects(
+    collectChunks(
+      adapter,
+      streamOptions({
+        messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'x', mediaType: 'image/png', bytes: 1, width: 10, height: 10 }, offloaded: true }] }],
+      }),
+    ),
+    /does not accept image/,
+  )
+})
+
 test('image input resolves bytes and streams', async () => {
   const seen: SeenCall[] = []
   const catalog = catalogStub({ img: { image: true, reasoning: false } })

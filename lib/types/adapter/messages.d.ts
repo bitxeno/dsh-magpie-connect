@@ -170,8 +170,48 @@ export interface RequestImageVersion {
     height: number;
 }
 export declare function zeroUsage(): PiUsage;
-/** True when any message carries a retained (non-offloaded) image block. */
+/**
+ * True when any message carries an image block, including one the surface has
+ * already offloaded.
+ *
+ * Mirrors `@deepseek-ai/dsh-llm`'s `contentHasImage`: an offloaded occurrence
+ * is still an image block, and every route must project it to placeholder text
+ * rather than treat the history as image-free. Treating offloaded blocks as
+ * "no image" is what made an all-offloaded history fall into the text path,
+ * which cannot represent them.
+ */
 export declare function contentHasImage(messages: readonly HarnessMessage[]): boolean;
+/**
+ * True when any message carries a retained (non-offloaded) image block, i.e.
+ * an occurrence whose bytes must be read from the attachment service.
+ *
+ * Offloaded occurrences need no bytes — they become placeholder text — so a
+ * history containing only offloaded images can be served without that service.
+ */
+export declare function contentHasRetainedImage(messages: readonly HarnessMessage[]): boolean;
+/**
+ * Placeholder text for one offloaded image occurrence.
+ *
+ * Mirrors `offloadedImageText(ref)` from `@deepseek-ai/dsh-llm`'s `content.ts`
+ * (called without a resolved access path, which is the only form available to
+ * a route that has no attachment service). Kept local because this plugin
+ * deliberately imports no `@deepseek-ai/*` package — see `src/homeDir.ts`.
+ */
+export declare function offloadedImageText(ref: ImageAttachmentRef): string;
+/**
+ * Replace every offloaded image occurrence in the request history with its
+ * placeholder text, leaving retained occurrences untouched.
+ *
+ * Mirrors `projectOffloadedImages` from `@deepseek-ai/dsh-llm`'s `content.ts`:
+ * an offloaded occurrence is a durable surface fact, so every route renders the
+ * same placeholder instead of pretending the history carries no image. Kept
+ * local for the same reason as {@link offloadedImageText}.
+ *
+ * @param messages - request history carrying the surface's `offloaded` marks.
+ * @returns the original list when nothing is offloaded, otherwise shallow
+ *   message copies with placeholder text in place of the omitted images.
+ */
+export declare function projectOffloadedImages(messages: readonly HarnessMessage[]): readonly HarnessMessage[];
 /** Request target for one attachment: fit within the pixel budget, cap bytes. */
 export declare function requestImageTarget(ref: ImageAttachmentRef): {
     width: number;
@@ -186,8 +226,12 @@ export declare function prepareRequestImages(messages: readonly HarnessMessage[]
 /** User/tool-result content with images resolved to handle text + bytes. */
 export declare function userContentWithImages(blocks: HarnessBlock[], requestImages: Map<string, RequestImageVersion>): string | PiContentBlock[];
 /**
- * Text-only conversion (no image bytes needed). Images without resolved
- * bytes cannot be sent — callers must route image-bearing requests through
+ * Text-only conversion (no image bytes needed).
+ *
+ * Offloaded image occurrences carry no bytes to resolve: they are a durable
+ * surface fact and become placeholder text, exactly as they do on the
+ * image-aware path. A retained image still needs the attachment service, so
+ * callers must route a request carrying one through
  * `toPiContextWithImages` instead.
  */
 export declare function toPiContext(options: HarnessGenerateOptions, entryEndpoints?: readonly string[]): PiContext;
