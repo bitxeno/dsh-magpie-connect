@@ -153,7 +153,8 @@ export interface AttachmentStore {
     readImageRequest(ref: ImageAttachmentRef, target: {
         width: number;
         height: number;
-        maxBytes: number;
+        maxImageBytes: number;
+        imageTargetBytes: number;
     }, signal?: AbortSignal): Promise<{
         data: Uint8Array;
         mediaType: string;
@@ -212,11 +213,20 @@ export declare function offloadedImageText(ref: ImageAttachmentRef): string;
  *   message copies with placeholder text in place of the omitted images.
  */
 export declare function projectOffloadedImages(messages: readonly HarnessMessage[]): readonly HarnessMessage[];
-/** Request target for one attachment: fit within the pixel budget, cap bytes. */
+/**
+ * Request target for one attachment: fit within the pixel budget, cap bytes.
+ *
+ * DSH's attachment service splits the byte limit into a hard `maxImageBytes`
+ * (encoded bytes, before base64) and a preferred `imageTargetBytes` (no
+ * greater than the hard limit). Older DSH releases used a single `maxBytes`;
+ * sending that shape now fails with INVALID_ATTACHMENT_REF because the hard
+ * limit arrives as undefined.
+ */
 export declare function requestImageTarget(ref: ImageAttachmentRef): {
     width: number;
     height: number;
-    maxBytes: number;
+    maxImageBytes: number;
+    imageTargetBytes: number;
 };
 /**
  * Resolve every retained image to request bytes. Offloaded occurrences need
