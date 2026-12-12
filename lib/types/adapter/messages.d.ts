@@ -153,6 +153,7 @@ export interface AttachmentStore {
     readImageRequest(ref: ImageAttachmentRef, target: {
         width: number;
         height: number;
+        maxBytes: number;
         maxImageBytes: number;
         imageTargetBytes: number;
     }, signal?: AbortSignal): Promise<{
@@ -225,6 +226,8 @@ export declare function projectOffloadedImages(messages: readonly HarnessMessage
 export declare function requestImageTarget(ref: ImageAttachmentRef): {
     width: number;
     height: number;
+    /** Legacy hard limit used by DSH versions before 0.2.2-rc.5. */
+    maxBytes: number;
     maxImageBytes: number;
     imageTargetBytes: number;
 };

@@ -110,7 +110,7 @@ export interface PiContext {
 export interface AttachmentStore {
   readImageRequest(
     ref: ImageAttachmentRef,
-    target: { width: number; height: number; maxImageBytes: number; imageTargetBytes: number },
+    target: { width: number; height: number; maxBytes: number; maxImageBytes: number; imageTargetBytes: number },
     signal?: AbortSignal,
   ): Promise<{ data: Uint8Array; mediaType: string; bytes: number; width: number; height: number }>
 }
@@ -265,18 +265,21 @@ export function projectOffloadedImages(messages: readonly HarnessMessage[]): rea
 export function requestImageTarget(ref: ImageAttachmentRef): {
   width: number
   height: number
+  /** Legacy hard limit used by DSH versions before 0.2.2-rc.5. */
+  maxBytes: number
   maxImageBytes: number
   imageTargetBytes: number
 } {
   const maxImageBytes = REQUEST_MAX_BYTES
   const pixels = ref.width * ref.height
   if (!(pixels > REQUEST_MAX_PIXELS) || !(ref.width > 0 && ref.height > 0)) {
-    return { width: ref.width, height: ref.height, maxImageBytes, imageTargetBytes: maxImageBytes }
+    return { width: ref.width, height: ref.height, maxBytes: maxImageBytes, maxImageBytes, imageTargetBytes: maxImageBytes }
   }
   const scale = Math.sqrt(REQUEST_MAX_PIXELS / pixels)
   return {
     width: Math.max(1, Math.floor(ref.width * scale)),
     height: Math.max(1, Math.floor(ref.height * scale)),
+    maxBytes: maxImageBytes,
     maxImageBytes,
     imageTargetBytes: maxImageBytes,
   }

@@ -119,6 +119,7 @@ test('requestImageTarget fits large images into the pixel budget', () => {
   assert.deepEqual(requestImageTarget({ attachmentId: 'a', mediaType: 'image/png', bytes: 1, width: 800, height: 600 }), {
     width: 800,
     height: 600,
+    maxBytes: 1048576,
     maxImageBytes: 1048576,
     imageTargetBytes: 1048576,
   })
