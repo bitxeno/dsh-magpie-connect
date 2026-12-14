@@ -5,6 +5,15 @@ name: release
 # pipeline. Tests/build run locally before the bump (devDependencies are
 # machine-local `link:` entries CI cannot install); the committed lib/ is what
 # gets published. A manual run re-checks the current files without a push.
+#
+# npm publishing uses Trusted Publishing (OIDC): the `id-token: write`
+# permission below lets GitHub mint a short-lived identity token that npm
+# exchanges for publish credentials, so there is no long-lived NPM_TOKEN
+# secret to expire. The package's Trusted Publisher on npmjs.com must name
+# this repository and this workflow file (release.yml) — configure it there
+# before the first release published through this path. Node 24 ships npm
+# 11.x (Trusted Publishing needs npm >= 11.5.1), and `registry-url` on
+# setup-node is what enables the OIDC exchange.
 on:
   push:
     branches: [main]
@@ -13,6 +22,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   release:
@@ -24,8 +34,15 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
+
+      # Trusted Publishing requires Node >= 22.14.0 and npm >= 11.5.1; log
+      # both so a runner image change that drops below that is obvious.
+      - name: Show Node and npm versions
+        run: |
+          node --version
+          npm --version
 
       - name: Resolve the version to release
         id: version
@@ -103,9 +120,9 @@ jobs:
       # Skipped when this exact version is already on the registry, so a
       # re-run after a transient failure retries the publish instead of
       # silently declaring the release complete.
+      # No NODE_AUTH_TOKEN: with Trusted Publishing configured on npmjs.com,
+      # npm publish authenticates via the OIDC token from `id-token: write`.
       - name: Publish to npm if missing
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           VERSION="${{ steps.version.outputs.version }}"
           if npm view "$(node -p "require('./package.json').name")@$VERSION" version >/dev/null 2>&1; then
