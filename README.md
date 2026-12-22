@@ -1,5 +1,7 @@
 # dsh-magpie-connect
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 把 Magpie 网关上的模型接进 DeepSeek Harness（DSH）的模型选择器。
 
 装好之后，你就能在 DSH 里直接选用网关提供的模型，不需要额外跑进程，也不用配代理。
@@ -202,4 +204,4 @@ pnpm run deploy:local   # 构建并同步到 web profile
 
 ## 许可证
 
-[MIT](./LICENSE)
+[MITNC-1.0](https://github.com/the-shop/mitnc)
