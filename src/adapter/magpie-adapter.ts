@@ -11,10 +11,12 @@ import { toStreamChunks, type HarnessChunk, type PiEvent } from './events.ts'
 import {
   contentHasImage,
   contentHasRetainedImage,
+  requestImageTarget,
   toPiContext,
   toPiContextWithImages,
   type AttachmentStore,
   type HarnessGenerateOptions,
+  type ImageAttachmentRef,
 } from './messages.ts'
 import { withStallTimeout } from './watchdog.ts'
 
@@ -24,7 +26,7 @@ import { withStallTimeout } from './watchdog.ts'
  * Responses API for responses-only models (Muse Spark / Codex / Grok lanes).
  *
  * Adapter contract: dsh-llm LlmAdapter (providerInfo/providerRetryPolicy/
- * imageRequestPricing/listModels/resolveModel/prepareCall/stream) —
+ * imageRequestPricing/imageRequestTarget/listModels/resolveModel/prepareCall/stream) —
  * structural, no host import.
  *
  * Images resolve through the harness attachment service; thinking levels come
@@ -303,6 +305,11 @@ export class MagpieAdapter {
    */
   imageRequestPricing(_provider: string, _model: string): undefined {
     return undefined
+  }
+
+  /** Use the same projection for the host's image budget and the wire request. */
+  imageRequestTarget(_provider: string, _model: string, image: ImageAttachmentRef): ReturnType<typeof requestImageTarget> {
+    return requestImageTarget(image)
   }
 
   /**
