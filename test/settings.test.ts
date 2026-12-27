@@ -136,6 +136,50 @@ test('SettingsStore without a path stays in memory', async () => {
   assert.deepEqual(store.get().enabledModels, ['x'])
 })
 
+test('only a durable candidate is published, and queued updates merge against the last commit', async () => {
+  const { readFileSync } = await import('node:fs')
+  const path = join(mkdtempSync(join(tmpdir(), 'magpie-commit-')), 'settings.json')
+  const store = new SettingsStore({ path })
+  await store.save({ baseUrl: 'https://example.invalid/v1', apiKey: 'first', enabledModels: ['a'] })
+  const published: string[] = []
+  store.onChange(() => published.push(store.get().apiKey!))
+  let checks = 0
+  const failed = store.save({ apiKey: crypto.randomUUID() }, () => {
+    assert.equal(store.get().apiKey, 'first')
+    if (++checks === 2) throw new Error('reject just before rename')
+  })
+  const second = store.save({ enabledModels: ['b'] })
+  assert.equal(store.get().apiKey, 'first')
+  await assert.rejects(failed, /before rename/)
+  await second
+  assert.deepEqual(published, ['first'])
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), store.get())
+  assert.deepEqual(store.get().enabledModels, ['b'])
+  await Promise.all([store.save({ apiKey: 'next' }), store.save({ showComposerIcon: false })])
+  assert.equal(store.get().apiKey, 'next')
+  assert.equal(store.get().showComposerIcon, false)
+  await store.save({ enabledModels: null })
+  assert.equal(store.get().enabledModels, undefined)
+  assert.equal('enabledModels' in JSON.parse(readFileSync(path, 'utf8')), false)
+})
+
+test('deferred legacy migration requires the original settings and backend generation', async () => {
+  const { writeFileSync, readFileSync } = await import('node:fs')
+  for (const scenario of ['same', 'replaced', 'saved']) {
+    const path = join(mkdtempSync(join(tmpdir(), 'magpie-deferred-')), 'settings.json')
+    writeFileSync(path, JSON.stringify({ apiKey: 'old', hiddenModels: ['b'] }))
+    const store = new SettingsStore({ path })
+    await store.initialize()
+    assert.equal(store.get().apiKey, 'old')
+    if (scenario === 'saved') await store.save({ apiKey: 'new', enabledModels: ['b'] })
+    await store.finishMigration(['a', 'b'], () => scenario !== 'replaced')
+    const disk = JSON.parse(readFileSync(path, 'utf8'))
+    if (scenario === 'same') assert.deepEqual(disk.enabledModels, ['a'])
+    if (scenario === 'replaced') assert.deepEqual(disk.hiddenModels, ['b'])
+    if (scenario === 'saved') assert.deepEqual(disk, { apiKey: 'new', enabledModels: ['b'] })
+  }
+})
+
 test('corrupt settings file reads as empty instead of throwing', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'magpie-settings-'))
   const { writeFileSync } = await import('node:fs')

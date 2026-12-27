@@ -212,7 +212,11 @@ export function normalizePageSettings(raw: unknown): MagpiePageSettings {
     }
     out.webKey = record.webKey.trim()
   }
-  if (record.enabledModels !== undefined) out.enabledModels = normalizeEnabledModels(record.enabledModels)
+  // An explicit null restores inheritance. Omission on a partial save leaves
+  // the existing allowlist alone, including on a connection-only save.
+  if (Object.hasOwn(record, 'enabledModels')) {
+    out.enabledModels = record.enabledModels == null ? undefined : normalizeEnabledModels(record.enabledModels)
+  }
   if (record.showComposerIcon !== undefined) {
     if (typeof record.showComposerIcon !== 'boolean') {
       throw new Error('dsh-magpie-connect: showComposerIcon must be a boolean')
@@ -316,6 +320,10 @@ export function isConfigured(endpoint: EffectiveEndpoint): boolean {
   return endpoint.baseUrl !== '' && endpoint.apiKey !== ''
 }
 
+// Overlapping plugin generations may briefly own the same file. Keep only a
+// completion barrier here, never the candidate or the return value of a save.
+const fileWrites = new Map<string | SettingsStore, Promise<void>>()
+
 /** In-memory settings with file persistence. Synchronous reads for the hot path. */
 export class SettingsStore {
   #path?: string
@@ -339,8 +347,7 @@ export class SettingsStore {
    */
   #loadFailed = false
   #settings: MagpiePageSettings = {}
-  /** Serializes writes: one persist in flight, so two generations cannot interleave. */
-  #writeChain: Promise<void> = Promise.resolve()
+  #legacyHidden?: string[]
   #listeners = new Set<() => void>()
   /**
    * Whether the state directory is the plugin's own (`$DSH_HOME/storages/…`),
@@ -472,16 +479,39 @@ export class SettingsStore {
     return this.get()
   }
 
-  /**
-   * Adopt a document already read and normalized by {@link read}, then run the
-   * legacy conversion against the directory that is now warm.
-   *
-   * This is the startup path: `read` -> `applyPageSettings` (so the catalog
-   * knows the user's endpoint) -> `catalog.start` (so the directory is real) ->
-   * `hydrate` (so a legacy file converts against the live gateway).
-   * @param raw - the normalized document from {@link read}.
-   * @param known - ids the old blacklist rules would have offered.
-   */
+  /** Load once before accepting requests. An unreadable file is retryable and
+   * must never open the editor with the defaults of a different account. */
+  async initialize(): Promise<void> {
+    await this.#serialize(async () => {
+      const { raw, exists } = await this.#resolveRaw()
+      let settings: MagpiePageSettings
+      try {
+        if (Array.isArray(raw)) throw new Error('Invalid settings document')
+        settings = exists ? normalizePageSettings(raw) : {}
+      } catch {
+        this.#loadFailed = true
+        throw new Error('dsh-magpie-connect: settings file was unreadable')
+      }
+      this.#loadFailed = false
+      this.replace(settings)
+      const hidden = (raw as { hiddenModels?: unknown } | undefined)?.hiddenModels
+      if (Array.isArray(hidden) && !settings.migratedFromHiddenModels && settings.enabledModels === undefined) {
+        this.#legacyHidden = hidden.filter((id): id is string => typeof id === 'string')
+      }
+    })
+  }
+
+  /** Any intervening write drops the migration. Never replay startup settings. */
+  async finishMigration(known: readonly string[], active: () => boolean): Promise<void> {
+    await this.#serialize(async () => {
+      if (!active() || !this.#legacyHidden) return
+      const next = migrateLegacySettings({ ...this.#settings, hiddenModels: this.#legacyHidden }, known).settings
+      await this.#writeNow(next, () => { if (!active()) throw new Error('Inactive settings generation') })
+      this.replace(next)
+    })
+  }
+
+  /** Adopt a supplied document (legacy standalone store API). */
   async hydrate(raw: MagpiePageSettings, known?: readonly string[]): Promise<MagpiePageSettings> {
     const { settings, migrated } = migrateLegacySettings(raw, known)
     this.#settings = settings
@@ -495,26 +525,24 @@ export class SettingsStore {
   }
 
   /** Merge a partial payload, persist, and notify listeners. */
-  async save(partial: unknown): Promise<MagpiePageSettings> {
+  async save(partial: unknown, check?: () => void): Promise<MagpiePageSettings> {
     const normalized = normalizePageSettings(partial)
-    // Guard: after a failed startup read, refuse a partial save (the model-list
-    // autosave posts only `enabledModels`) — persisting the blank in-memory
-    // state would erase credentials we merely failed to load.
-    if (this.#loadFailed && normalized.baseUrl === undefined && normalized.apiKey === undefined) {
-      throw new Error(
-        'dsh-magpie-connect: settings file was unreadable; refusing to overwrite it with a partial save — reload the settings page or restore settings.json',
-      )
-    }
-    this.#settings = { ...this.#settings, ...normalized }
-    await this.persist()
-    // A complete save (both credentials present) proves the state is trustworthy again.
-    if (normalized.baseUrl !== undefined && normalized.apiKey !== undefined) this.#loadFailed = false
-    this.#emit()
-    return this.get()
+    return this.#serialize(async () => {
+      check?.()
+      if (this.#loadFailed && (normalized.baseUrl === undefined || normalized.apiKey === undefined)) {
+        throw new Error('dsh-magpie-connect: settings file was unreadable; refusing a partial save')
+      }
+      const next = { ...this.#settings, ...normalized }
+      await this.#writeNow(next, check)
+      this.#loadFailed = false
+      this.replace(next)
+      return this.get()
+    })
   }
 
   /** Replace the whole document (used at startup after load). */
   replace(next: MagpiePageSettings): void {
+    this.#legacyHidden = undefined
     this.#settings = cloneSettings(next)
     this.#emit()
   }
@@ -526,15 +554,17 @@ export class SettingsStore {
     }
   }
 
+  #serialize<T>(task: () => Promise<T>): Promise<T> {
+    const key = this.#path ?? this
+    const result = (fileWrites.get(key) ?? Promise.resolve()).then(task)
+    const done = result.then(() => {}, () => {})
+    fileWrites.set(key, done)
+    void done.then(() => { if (fileWrites.get(key) === done) fileWrites.delete(key) })
+    return result
+  }
+
   async persist(): Promise<void> {
-    if (!this.#path) return
-    // Serialize: one write in flight, so overlapping generations cannot
-    // interleave a read-modify-write or clobber each other's temp file.
-    this.#writeChain = this.#writeChain.then(
-      () => this.#writeNow(),
-      () => this.#writeNow(),
-    )
-    await this.#writeChain
+    await this.#serialize(() => this.#writeNow(this.#settings))
   }
 
   /**
@@ -546,7 +576,7 @@ export class SettingsStore {
    * did not exist and a concurrent read saw an empty document), and a random
    * suffix so two generations in one process cannot share a temp name.
    */
-  async #writeNow(): Promise<void> {
+  async #writeNow(candidate: MagpiePageSettings, check?: () => void): Promise<void> {
     const target = this.#path
     if (!target) return
     const dir = dirname(target)
@@ -554,7 +584,8 @@ export class SettingsStore {
     if (this.#privateDir) await this.#chmodQuietly(dir, 0o700)
     const tmp = `${target}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
     try {
-      await writeFile(tmp, JSON.stringify(this.#settings, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      await writeFile(tmp, JSON.stringify(candidate, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      check?.()
       await rename(tmp, target)
     } finally {
       await rm(tmp, { force: true }).catch(() => {})

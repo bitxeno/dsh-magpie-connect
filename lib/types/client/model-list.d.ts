@@ -15,10 +15,8 @@ import { type CandidateRow, type ModelRow } from './model-visibility.ts';
  * The dialog offers the gateway's live directory; ticking rows and applying
  * replaces the allowlist with exactly those rows.
  *
- * Fetching asks the endpoint **the form currently shows** — including a key
- * typed but not yet saved — so filling in a gateway is one pass instead of
- * save-then-return. The reply is candidates the user picks from, never
- * configuration written behind them.
+ * Candidates belong to the saved connection. Editing credentials invalidates
+ * the picker, so its selection cannot be applied to an unrelated account.
  */
 export type { CandidateRow, ModelRow };
 /** Props of {@link ModelListEditor}. */
@@ -35,13 +33,6 @@ export interface ModelListEditorProps {
      * message; the editor owns showing it.
      */
     onFetch: () => Promise<readonly CandidateRow[]>;
-    /**
-     * Re-read the gateway's directory into the list. The dialog asks the endpoint
-     * the form shows — which may be newer than the one the list was read from —
-     * so after a successful fetch the list is re-read and a model the user ticks
-     * has a row to appear in.
-     */
-    onRefresh: () => Promise<void>;
     /** Replace the allowlist (`undefined` = restore inheritance). */
     onEnabledChange: (enabled: string[] | undefined) => void;
     /** Disable every control (a pending save/probe). */

@@ -213,20 +213,16 @@ export declare class SettingsStore {
      *   compute the allowlist; omitted when the directory is not known yet.
      */
     load(known?: readonly string[]): Promise<MagpiePageSettings>;
-    /**
-     * Adopt a document already read and normalized by {@link read}, then run the
-     * legacy conversion against the directory that is now warm.
-     *
-     * This is the startup path: `read` -> `applyPageSettings` (so the catalog
-     * knows the user's endpoint) -> `catalog.start` (so the directory is real) ->
-     * `hydrate` (so a legacy file converts against the live gateway).
-     * @param raw - the normalized document from {@link read}.
-     * @param known - ids the old blacklist rules would have offered.
-     */
+    /** Load once before accepting requests. An unreadable file is retryable and
+     * must never open the editor with the defaults of a different account. */
+    initialize(): Promise<void>;
+    /** Any intervening write drops the migration. Never replay startup settings. */
+    finishMigration(known: readonly string[], active: () => boolean): Promise<void>;
+    /** Adopt a supplied document (legacy standalone store API). */
     hydrate(raw: MagpiePageSettings, known?: readonly string[]): Promise<MagpiePageSettings>;
     get(): MagpiePageSettings;
     /** Merge a partial payload, persist, and notify listeners. */
-    save(partial: unknown): Promise<MagpiePageSettings>;
+    save(partial: unknown, check?: () => void): Promise<MagpiePageSettings>;
     /** Replace the whole document (used at startup after load). */
     replace(next: MagpiePageSettings): void;
     onChange(listener: () => void): () => void;

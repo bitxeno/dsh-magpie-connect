@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   disableOne,
+  effectiveModelIds,
   enableOne,
   enabledAfterAdopt,
   initialPicked,
@@ -77,6 +78,25 @@ test('enableOne does not mutate the array it was given', () => {
   const enabled = ['a']
   enableOne(enabled, 'b')
   assert.deepEqual(enabled, ['a'])
+})
+
+test('removing one inherited row keeps every model hidden by the current filter', () => {
+  const models = [row('a'), row('match'), row('c')]
+  const visible = models.filter(model => model.id.includes('match'))
+  assert.deepEqual(disableOne(effectiveModelIds(models, undefined), visible[0]!.id), ['a', 'c'])
+})
+
+test('removing from an explicit list keeps unlisted ids and never adds other directory models', () => {
+  const models = [row('a'), row('b'), row('c')]
+  const enabled = ['offline', 'b', 'a']
+  assert.deepEqual(disableOne(effectiveModelIds(models, enabled), 'b'), ['offline', 'a'])
+  assert.deepEqual(enabled, ['offline', 'b', 'a'])
+})
+
+test('restoring inheritance shows all rows immediately despite stale disabled flags', () => {
+  const models = [row('a', false), row('b', false)]
+  assert.deepEqual(effectiveModelIds(models, []), [])
+  assert.deepEqual(effectiveModelIds(models, undefined), ['a', 'b'])
 })
 
 test('disableOne removes exactly the dropped model', () => {

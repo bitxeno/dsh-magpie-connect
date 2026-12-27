@@ -80,6 +80,9 @@ export declare function enabledAfterAdopt(candidates: readonly CandidateRow[], p
  * @returns the allowlist after the action.
  */
 export declare function enableOne(enabled: readonly string[], id: string): string[];
+/** Resolve inheritance before filtering the view. An explicit list can also
+ * contain temporarily unlisted ids that a single removal must preserve. */
+export declare function effectiveModelIds(models: readonly ModelRow[], enabled: readonly string[] | undefined): readonly string[];
 /**
  * Remove one model from the allowlist (the list's "remove" action).
  * @param enabled - the allowlist before the action.

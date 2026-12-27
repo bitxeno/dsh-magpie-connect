@@ -93,6 +93,12 @@ export function enableOne(enabled: readonly string[], id: string): string[] {
   return enabled.includes(id) ? [...enabled] : [...enabled, id]
 }
 
+/** Resolve inheritance before filtering the view. An explicit list can also
+ * contain temporarily unlisted ids that a single removal must preserve. */
+export function effectiveModelIds(models: readonly ModelRow[], enabled: readonly string[] | undefined): readonly string[] {
+  return enabled ?? models.map(row => row.id)
+}
+
 /**
  * Remove one model from the allowlist (the list's "remove" action).
  * @param enabled - the allowlist before the action.

@@ -8,8 +8,8 @@ import { dirname, join } from 'node:path'
  * Single source: `GET {baseUrl}/models` already curates the servable set
  * with full per-model metadata (modalities, native endpoints, reasoning
  * ladders, context limits). There is no paid/free filter — everything listed
- * is exposed. A disk cache plus a compile-time static snapshot covers gateway
- * outages (the plugin still registers, the picker still lists).
+ * is exposed. Authenticated directories stay in memory. On an offline cold
+ * start only the built-in snapshot is safe to use with a gateway key.
  *
  * The gateway guards that endpoint with the same Bearer key as inference, so
  * every fetch here carries it: a keyless refresh is answered 401 and the
@@ -297,6 +297,11 @@ export class ModelCatalog {
   #cachePath?: string
   #baseUrl: string
   #apiKey: string
+  #endpointGeneration = 0
+  #operation = 0
+  #account = randomBytes(16).toString('hex')
+  // A random validator for the settings page. Never expose or hash credentials.
+  #revision = randomBytes(16).toString('hex')
   #fetch: typeof fetch
   #now: () => number
   #timer: NodeJS.Timeout | null = null
@@ -346,6 +351,7 @@ export class ModelCatalog {
 
   stop(): void {
     this.#stopped = true
+    this.#operation += 1
     if (this.#timer) {
       clearInterval(this.#timer)
       this.#timer = null
@@ -409,6 +415,21 @@ export class ModelCatalog {
     return this.#baseUrl !== ''
   }
 
+  /** Changes whenever the directory or its allowlist changes, including on reload. */
+  get revision(): string {
+    return this.#revision
+  }
+
+  /** Opaque endpoint generation, independent of both the key and row changes. */
+  get account(): string {
+    return this.#account
+  }
+
+  /** Discovery and periodic refresh share one ordering even for A → B → A. */
+  beginRead(): number {
+    return ++this.#operation
+  }
+
   /**
    * Auth header for every catalog fetch. The gateway guards `GET /models` with
    * the same Bearer key as inference, so omitting it is answered 401 — which
@@ -435,12 +456,13 @@ export class ModelCatalog {
    * @param entries - the decoded gateway directory just fetched.
    * @returns whether the directory was adopted.
    */
-  adoptDirectory(entries: Map<string, MagpieModelEntry>): boolean {
-    if (entries.size === 0) return false
+  adoptDirectory(entries: Map<string, MagpieModelEntry>, ticket = this.beginRead()): boolean {
+    if (entries.size === 0 || ticket !== this.#operation || this.#stopped) return false
+    this.#revision = randomBytes(16).toString('hex')
     this.#entries = new Map(entries)
     this.#updatedAt = this.#now()
     this.#lastError = ''
-    if (this.#cachePath) void saveModelsCache(this.#cachePath, entries, this.#now()).catch(() => {})
+    if (this.#cachePath && !this.#apiKey) void saveModelsCache(this.#cachePath, entries, this.#now()).catch(() => {})
     this.#announce()
     return true
   }
@@ -450,17 +472,24 @@ export class ModelCatalog {
       this.#lastError = 'magpie gateway API URL or key is not configured — set both on the Magpie settings page'
       return
     }
+    const ticket = this.beginRead()
     try {
       const entries = await fetchMagpieModels(this.#baseUrl, this.#fetch, { headers: this.#authHeaders() })
+      if (ticket !== this.#operation) return
+      this.#revision = randomBytes(16).toString('hex')
       this.#entries = entries
       this.#updatedAt = this.#now()
       this.#lastError = ''
-      if (this.#cachePath) await saveModelsCache(this.#cachePath, entries, this.#now()).catch(() => {})
+      if (this.#cachePath && !this.#apiKey) await saveModelsCache(this.#cachePath, entries, this.#now()).catch(() => {})
     } catch (err) {
-      // Network failure with a cached copy is not fatal: load the cache.
-      if (this.#cachePath && this.#entries.size === 0) {
+      if (ticket !== this.#operation) return
+      // The legacy disk snapshot has no account identity. Keep it untouched
+      // and never restore it for a keyed endpoint, including after a restart.
+      if (!this.#apiKey && this.#endpointGeneration === 0 && this.#cachePath && this.#entries.size === 0) {
         const cached = await loadModelsCache(this.#cachePath).catch(() => null)
+        if (ticket !== this.#operation || this.#entries.size > 0) return
         if (cached && cached.size > 0) {
+          this.#revision = randomBytes(16).toString('hex')
           this.#entries = cached
           this.#updatedAt = this.#updatedAt === 0 ? this.#now() : this.#updatedAt
           return
@@ -483,6 +512,7 @@ export class ModelCatalog {
   setEnabled(ids: readonly string[] | null): void {
     const next = ids === null ? null : new Set(ids)
     if (this.#sameSet(next)) return
+    this.#revision = randomBytes(16).toString('hex')
     this.#enabled = next
     this.#announce()
   }
@@ -525,10 +555,8 @@ export class ModelCatalog {
    * change).
    *
    * The key is part of the identity here, not just the URL: the gateway's
-   * `GET /models` is key-guarded, so a key-only edit — the common case of
-   * pasting a fresh key — must re-read the directory too. When only the key
-   * moves the live entries are kept and merely re-fetched; when the root
-   * moves they are dropped, because they describe a different gateway.
+   * `GET /models` is key-guarded. Even the same gateway can return different
+   * directories to two accounts, so discard rows and ignore outstanding reads.
    * @param baseUrl - the versioned API root ('' = unconfigured).
    * @param apiKey - the gateway credential sent as a Bearer header.
    */
@@ -536,15 +564,14 @@ export class ModelCatalog {
     const root = baseUrl.replace(/\/+$/, '')
     const key = apiKey
     if (root === this.#baseUrl && key === this.#apiKey) return
-    const rootChanged = root !== this.#baseUrl
+    this.#endpointGeneration += 1
+    this.#operation += 1
+    this.#account = randomBytes(16).toString('hex')
+    this.#revision = randomBytes(16).toString('hex')
     this.#baseUrl = root
     this.#apiKey = key
-    if (rootChanged) {
-      // Drop entries from the previous root: the picker must not serve a
-      // stale directory, and clearing unconfigured state must empty it.
-      this.#entries = new Map()
-      this.#updatedAt = 0
-    }
+    this.#entries = new Map()
+    this.#updatedAt = 0
     this.#lastError = root === '' ? 'magpie gateway API URL or key is not configured — set both on the Magpie settings page' : ''
     // The picker must not keep serving the previous endpoint's directory.
     this.#announce()

@@ -33,6 +33,9 @@ declare module '@deepseek-ai/dsh-client-ui-primitives' {
 declare const __PLUGIN_VERSION__: string
 
 declare namespace JSX {
+  interface IntrinsicAttributes {
+    key?: string | number
+  }
   interface IntrinsicElements {
     [tag: string]: unknown
   }
