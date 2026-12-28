@@ -4,7 +4,7 @@ export const NS = 'magpie-connect'
 
 type Dict = Record<string, string>
 
-export const EN: Dict = {
+export const EN = {
   nav: 'Magpie',
   title: 'Magpie gateway',
   intro: 'Connect DSH to the Magpie model gateway. Changes save to this machine and apply immediately — no restart needed.',
@@ -204,9 +204,12 @@ export const EN: Dict = {
   mcpTestTools: 'Tools: {names}',
   mcpTestFailed: 'Test failed: {message}',
   mcpTestFailedNoMessage: 'the hub did not answer',
-}
+} satisfies Dict
 
-export const ZH: Dict = {
+/** Every key the client dictionaries must provide; English is canonical. */
+export type MessageKey = keyof typeof EN
+
+export const ZH: Record<MessageKey, string> = {
   nav: 'Magpie 网关',
   title: 'Magpie 网关',
   intro: '把 DSH 接入 Magpie 模型网关。修改保存在本机并立即生效，无需重启。',
@@ -426,8 +429,9 @@ function format(template: string, params?: Record<string, unknown>): string {
 
 export function text(key: string, params?: Record<string, unknown>): string {
   const active = localeRuntime?.getSnapshot().active
-  const dictionary = active === 'zh' ? ZH : EN
-  return format(dictionary[key] ?? EN[key] ?? key, params)
+  const dictionary: Dict = active === 'zh' ? ZH : EN
+  const fallback: Dict = EN
+  return format(dictionary[key] ?? fallback[key] ?? key, params)
 }
 
 function subscribe(listener: () => void): () => void {

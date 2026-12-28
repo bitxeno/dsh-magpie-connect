@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Magpie gateway",
+    "description": "Connect DSH to the Magpie model gateway for models with image input and thinking levels, plus optional web search and MCP tools. Configure it in Settings → Magpie."
+  }
+}

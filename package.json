@@ -19,6 +19,7 @@
       "default": "./lib/client.js"
     },
     "./icon": "./assets/icon.svg",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "engines": {
@@ -43,6 +44,7 @@
   "files": [
     "lib",
     "assets/icon.svg",
+    "locale/*.json",
     "cordis.patch.yml",
     "dsh.plugin.json",
     "screenshots.json",
