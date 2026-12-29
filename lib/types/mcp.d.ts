@@ -119,6 +119,8 @@ export declare function probeMagpieHub(endpoint: EffectiveEndpoint, options: {
     fetchImpl?: typeof fetch;
     signal?: AbortSignal;
     agent?: string;
+    /** Report the hub as DSH will expose it, without `get_skill`. */
+    hideGetSkill?: boolean;
 }): Promise<HubProbeOutcome>;
 /** One raw MCP tool as `tools/list` returns it. */
 export interface RawMcpTool {
@@ -146,6 +148,8 @@ export declare function listHubTools(endpoint: EffectiveEndpoint, options: {
     fetchImpl?: typeof fetch;
     agent?: string;
     signal?: AbortSignal;
+    /** Hide Magpie's `get_skill` (the user reads skills via DSH's local `skill` tool). */
+    hideGetSkill?: boolean;
 }): Promise<RawMcpTool[]>;
 /**
  * Run one hub tool by its `<server>__<tool>` name with a bare `tools/call`.
@@ -167,5 +171,7 @@ export declare const HUB_FIND_TOOL = "find_tools";
 export declare const HUB_CALL_TOOL = "call_tool";
 /** Newer Magpies add a code-running proxy alongside the pair. */
 export declare const HUB_RUN_CODE_TOOL = "run_code";
+/** Magpie's own skill reader; hidden on request so DSH's local `skill` tool wins. */
+export declare const HUB_SKILL_TOOL = "get_skill";
 /** Above this many hub tools, expose `find_tools` + `call_tool` instead of every schema. */
 export declare const MCP_ON_DEMAND_OVER = 10;
