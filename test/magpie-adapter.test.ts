@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { MagpieAdapter, planReasoningEffort, type CatalogLike } from '../src/adapter/magpie-adapter.ts'
 import { decodeMagpieModels, ModelCatalog } from '../src/adapter/catalog.ts'
 import type { HarnessChunk, PiEvent } from '../src/adapter/events.ts'
-import type { HarnessGenerateOptions, HarnessMessage } from '../src/adapter/messages.ts'
+import { requestImageTarget, type HarnessGenerateOptions, type HarnessMessage } from '../src/adapter/messages.ts'
 
 function catalogStub(entries: Record<string, { image?: boolean; reasoning?: boolean; efforts?: string[]; responses?: boolean; context?: number; max?: number }>): CatalogLike {
   return {
@@ -30,8 +30,19 @@ function catalogStub(entries: Record<string, { image?: boolean; reasoning?: bool
 
 test('MagpieAdapter implements the full dsh-llm adapter surface', () => {
   const adapter = testAdapter(new ModelCatalog())
-  for (const method of ['providerInfo', 'providerRetryPolicy', 'imageRequestPricing', 'listModels', 'resolveModel', 'prepareCall', 'stream']) {
+  for (const method of ['providerInfo', 'providerRetryPolicy', 'imageRequestPricing', 'imageRequestTarget', 'listModels', 'resolveModel', 'prepareCall', 'stream']) {
     assert.equal(typeof (adapter as unknown as Record<string, unknown>)[method], 'function', `missing method: ${method}`)
+  }
+})
+
+test('imageRequestTarget reports the exact projection used when preparing attachments', () => {
+  const adapter = testAdapter(new ModelCatalog())
+  for (const width of [320, 8192]) {
+    const image = { attachmentId: 'fixture', mediaType: 'image/png', bytes: 4096, width, height: width }
+    const target = adapter.imageRequestTarget('dsh-magpie-connect', 'model', image)
+    assert.deepEqual(target, requestImageTarget(image))
+    if (width === 320) assert.equal(target.width, width)
+    else assert.ok(target.width < width)
   }
 })
 
@@ -501,6 +512,27 @@ test('image input resolves bytes and streams', async () => {
   )
   assert.deepEqual((finishOf(chunks) as { reason: unknown }).reason, { kind: 'stop' })
   assert.equal(seen.length, 1)
+})
+
+test('switching accounts during image resolution aborts before contacting either gateway', async () => {
+  const seen: SeenCall[] = []
+  const catalog = catalogStub({ img: { image: true, reasoning: false } })
+  let account = 'a'
+  const adapter = testAdapter(catalog, {
+    runtime: { baseUrl: () => `https://${account}.example/v1`, apiKey: () => account },
+    providerOverride: cannedProvider([textLeg('unexpected', 'stop')], seen),
+    resolveAttachments: () => ({
+      async readImageRequest(ref) {
+        account = 'b'
+        return { data: new Uint8Array([1]), mediaType: ref.mediaType, bytes: 1, width: 10, height: 10 }
+      },
+    }),
+  })
+  await assert.rejects(collectChunks(adapter, streamOptions({
+    model: 'img',
+    messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'x', mediaType: 'image/png', bytes: 1, width: 10, height: 10 } }] }],
+  })), /connection changed/)
+  assert.equal(seen.length, 0)
 })
 
 test('live runtime endpoint overrides the static baseUrl/apiKey per request', async () => {

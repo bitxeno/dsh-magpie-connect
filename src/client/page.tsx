@@ -4,10 +4,13 @@ import { NS, text, useLocaleRevision } from './i18n.ts'
 import { ModelListEditor, type CandidateRow, type ModelRow } from './model-list.tsx'
 import { createModelPoller, createSettingsWrites } from './settings-session.ts'
 import { SETTINGS_API, settingsCache } from './settings-cache.ts'
-import type { MagpieSearchMode, MagpieSettingsView, McpServerStatusView } from '../settings.ts'
+import type { MagpieSearchMode, MagpieSettingsView, McpServerStatusView, SkillsDirMode } from '../settings.ts'
+import type { SkillsKeptEntry, SkillsSyncResult } from '../skills-sync.ts'
 
 /** 「测试 MCP」路由（与 Host 侧 MCP_TEST_API 一致）。 */
 const MCP_TEST_API = '/api/magpie-mcp-test'
+/** 技能同步路由（与 Host 侧 SKILLS_SYNC_API 一致）。 */
+const SKILLS_SYNC_API = '/api/magpie-skills-sync'
 
 export const PLUGIN_VERSION: string = __PLUGIN_VERSION__
 
@@ -96,15 +99,15 @@ interface Envelope {
 const REQUEST_TIMEOUT_MS = 30_000
 
 async function request(path: string, method = 'GET', body?: unknown, options: {
-  revision?: string; account?: string; signal?: AbortSignal
+  revision?: string; account?: string; signal?: AbortSignal; timeoutMs?: number
 } = {}): Promise<unknown> {
-  const { revision, account, signal } = options
+  const { revision, account, signal, timeoutMs = REQUEST_TIMEOUT_MS } = options
   signal?.throwIfAborted()
   if (method === 'POST' && (path === SETTINGS_API || path === '/api/magpie-discover')) settingsCache.clear()
   const controller = new AbortController()
   const cancel = () => controller.abort()
   signal?.addEventListener('abort', cancel, { once: true })
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   let response: Response
   try {
     response = await fetch(path, {
@@ -253,6 +256,8 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
   const [mcpRegisteredCount, setMcpRegisteredCount] = useState<number | undefined>(undefined)
   const [mcpServerError, setMcpServerError] = useState<string | undefined>(undefined)
   const [mcpBusy, setMcpBusy] = useState(false)
+  const [mcpHideGetSkill, setMcpHideGetSkill] = useState(false)
+  const [mcpSavingHide, setMcpSavingHide] = useState(false)
   const [mcpNotice, setMcpNotice] = useState<string | undefined>(undefined)
   const [mcpError, setMcpError] = useState<string | undefined>(undefined)
   /** 「测试 MCP」按钮的状态与结果（对 Hub 做一次 initialize+tools/list 探测）。 */
@@ -260,6 +265,19 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
   const [mcpTestResult, setMcpTestResult] = useState<
     { ok: true; toolCount: number; hubOff?: boolean; toolNames: string[] } | { ok: false; error: string } | undefined
   >(undefined)
+  /** 技能同步卡片状态：默认收缩，与 MCP/网页搜索等可选功能一致。 */
+  const [skillsOpen, setSkillsOpen] = useState(false)
+  const [skillsAutoCheck, setSkillsAutoCheck] = useState(false)
+  const [skillsDirMode, setSkillsDirMode] = useState<SkillsDirMode>('dsh')
+  const [skillsDirSource, setSkillsDirSource] = useState<'env' | 'setting'>('setting')
+  const [skillsDirs, setSkillsDirs] = useState<string[]>([])
+  const [skillsBusy, setSkillsBusy] = useState(false)
+  const [skillsSavingAuto, setSkillsSavingAuto] = useState(false)
+  const [skillsSavingDir, setSkillsSavingDir] = useState(false)
+  const [skillsResult, setSkillsResult] = useState<SkillsSyncResult | undefined>(undefined)
+  const [skillsError, setSkillsError] = useState<string | undefined>(undefined)
+  const [skillsAutoError, setSkillsAutoError] = useState<string | undefined>(undefined)
+  const [skillsDirError, setSkillsDirError] = useState<string | undefined>(undefined)
   /** 网页搜索相关设置与 DSH 绑定状态。 */
   const [searchMode, setSearchMode] = useState<MagpieSearchMode>('mcp')
   const [searchModel, setSearchModel] = useState('')
@@ -332,6 +350,7 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
       setSearchSwitchable(settings.searchSwitchable === true)
       setActiveSearchProvider(settings.activeSearchProvider)
       setMcpEnabled(settings.mcpEnabled === true)
+      setMcpHideGetSkill(settings.mcpHideGetSkill === true)
       setMcpAvailable(settings.mcpAvailable === true)
       setMcpRegistered(settings.mcpRegistered === true)
       setMcpStatus(settings.mcpStatus)
@@ -340,6 +359,10 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
       setMcpHubToolCount(settings.mcpHubToolCount)
       setMcpRegisteredCount(settings.mcpRegisteredCount)
       setMcpServerError(settings.mcpError)
+      setSkillsAutoCheck(settings.skillsAutoCheck === true)
+      setSkillsDirMode(settings.skillsDirMode === 'agents' ? 'agents' : 'dsh')
+      setSkillsDirSource(settings.skillsDirSource === 'env' ? 'env' : 'setting')
+      setSkillsDirs(settings.skillsDirs ?? [])
       setModels(listed)
       setLoaded(true)
       if (settings.hasApiKey) poller.watch(snapshot)
@@ -446,6 +469,7 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
   /** 将服务端返回的最新 MCP Hub 状态同步到本地 state。 */
   const syncMcpState = (saved: MagpieSettingsView): void => {
     setMcpEnabled(saved.mcpEnabled === true)
+    setMcpHideGetSkill(saved.mcpHideGetSkill === true)
     setMcpAvailable(saved.mcpAvailable === true)
     setMcpRegistered(saved.mcpRegistered === true)
     setMcpStatus(saved.mcpStatus)
@@ -480,6 +504,29 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
   }
 
   /**
+   * 隐藏/恢复 Magpie 的 get_skill 工具。只提交该字段，保存后 Host 重新拉取
+   * 工具清单并重建工具集；失败时把开关拨回真实状态。
+   */
+  const toggleMcpHideGetSkill = (next: boolean): void => {
+    setMcpHideGetSkill(next)
+    setMcpSavingHide(true)
+    setMcpError(undefined)
+    setMcpNotice(undefined)
+    saveFields({ mcpHideGetSkill: next })
+      .then((saved) => {
+        syncMcpState(saved)
+        setMcpNotice(text('mcpHideGetSkillSaved'))
+      })
+      .catch((cause: unknown) => {
+        setMcpHideGetSkill((previous) => !previous)
+        setMcpError(cause instanceof Error ? cause.message : String(cause))
+      })
+      .finally(() => {
+        setMcpSavingHide(false)
+      })
+  }
+
+  /**
    * 测试 Hub 是否可达：用当前表单（或已保存）的地址与 Key 直接在 Host 侧对
    * `/mcp/magpie/hub` 做一次 initialize + tools/list，不注册任何实例。
    */
@@ -493,7 +540,7 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
         const result = (await request(MCP_TEST_API, 'POST', {
           baseUrl,
           ...(apiKey.trim() === '' ? {} : { apiKey }),
-        })) as { ok: boolean; toolCount: number; toolNames?: string[]; hubOff?: boolean; error?: string }
+        }, { account: owner, signal: writes.signal })) as { ok: boolean; toolCount: number; toolNames?: string[]; hubOff?: boolean; error?: string }
         if (result.ok === true) {
           setMcpTestResult({
             ok: true,
@@ -510,6 +557,87 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
         setMcpTestBusy(false)
       }
     })()
+  }
+
+  /** 将服务端返回的最新技能同步设置同步到本地 state。 */
+  const syncSkillsState = (saved: MagpieSettingsView): void => {
+    setSkillsAutoCheck(saved.skillsAutoCheck === true)
+    setSkillsDirMode(saved.skillsDirMode === 'agents' ? 'agents' : 'dsh')
+    setSkillsDirSource(saved.skillsDirSource === 'env' ? 'env' : 'setting')
+    setSkillsDirs(saved.skillsDirs ?? [])
+  }
+
+  /**
+   * 切换技能保存位置。只提交 `skillsDirMode`，不重提凭据；保存失败时
+   * 把下拉框拨回切换前的模式，避免界面显示与磁盘不一致。
+   */
+  const changeSkillsDirMode = (next: SkillsDirMode): void => {
+    const previous = skillsDirMode
+    setSkillsDirMode(next)
+    setSkillsSavingDir(true)
+    setSkillsDirError(undefined)
+    saveFields({ skillsDirMode: next })
+      .then((saved) => {
+        syncSkillsState(saved)
+        setSkillsResult(undefined)
+        setSkillsError(undefined)
+      })
+      .catch((cause: unknown) => {
+        setSkillsDirMode(previous)
+        setSkillsDirError(text('skillsDirSaveFailed', { message: cause instanceof Error ? cause.message : String(cause) }))
+      })
+      .finally(() => {
+        setSkillsSavingDir(false)
+      })
+  }
+
+  /**
+   * 单独保存「启动 DSH 时检查更新」开关。只提交这一个字段，不会误提交
+   * 表单里尚未保存的地址或 Key；保存失败时把开关拨回真实状态。
+   */
+  const toggleSkillsAutoCheck = (next: boolean): void => {
+    setSkillsSavingAuto(true)
+    setSkillsAutoError(undefined)
+    setSkillsError(undefined)
+    saveFields({ skillsAutoCheck: next })
+      .then((saved) => {
+        syncSkillsState(saved)
+      })
+      .catch((cause: unknown) => {
+        setSkillsAutoError(text('skillsAutoSaveFailed', { message: cause instanceof Error ? cause.message : String(cause) }))
+        setSkillsAutoCheck((previous) => !previous)
+      })
+      .finally(() => {
+        setSkillsSavingAuto(false)
+      })
+  }
+
+  /** 使用已保存的网关地址与 Key 立即拉取一次 Magpie 资源库技能。 */
+  const syncSkillsNow = (): void => {
+    setSkillsBusy(true)
+    setSkillsError(undefined)
+    setSkillsResult(undefined)
+    void (async () => {
+      try {
+        const result = (await request(SKILLS_SYNC_API, 'POST', undefined, { account: owner, signal: writes.signal, timeoutMs: 60_000 })) as SkillsSyncResult
+        setSkillsResult(result)
+        setSkillsDirs(result.dirs ?? [])
+      } catch (cause: unknown) {
+        setSkillsError(cause instanceof Error ? cause.message : String(cause))
+      } finally {
+        setSkillsBusy(false)
+      }
+    })()
+  }
+
+  const keptNames = (result: SkillsSyncResult, reason: SkillsKeptEntry['reason']): string[] => {
+    const seen: string[] = []
+    for (const entry of result.kept) {
+      if (entry.reason !== reason) continue
+      const label = entry.reason === 'other-source' && entry.from !== undefined ? `${entry.name} (${entry.from})` : entry.name
+      if (!seen.includes(label)) seen.push(label)
+    }
+    return seen
   }
   const toggleSearchActive = (nextActive: boolean): void => {
     setSearchBusy('saving')
@@ -563,7 +691,7 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
           ...(apiKey.trim() === '' ? {} : { apiKey }),
           searchMode,
           searchModel: searchModel.trim(),
-        })) as { count: number; hasContent?: boolean }
+        }, { account: owner, signal: writes.signal })) as { count: number; hasContent?: boolean }
         setSearchNotice(
           result.count === 0 && result.hasContent === true
             ? text('webSearchTestOkContent')
@@ -594,11 +722,21 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
       setSavedUrl(saved.baseUrl)
       setHasApiKey(saved.hasApiKey)
       setHasWebKey(saved.hasWebKey)
+      if (owner !== account.current) {
+        setWebKey('')
+        setWebKeyStatus('idle')
+        setWebKeyError(undefined)
+      }
       setSearchActive(saved.searchActive === true)
       setSearchRegistered(saved.searchRegistered === true)
       setSearchSwitchable(saved.searchSwitchable === true)
       setActiveSearchProvider(saved.activeSearchProvider)
       syncMcpState(saved)
+      syncSkillsState(saved)
+      setSkillsResult(undefined)
+      setSkillsError(undefined)
+      setSkillsAutoError(undefined)
+      setSkillsDirError(undefined)
       // Never keep typed secrets in component state after they are stored.
       setApiKey('')
       // The connection save never resubmits an allowlist from the old form.
@@ -620,7 +758,7 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
     setError(undefined)
     setNotice(undefined)
     try {
-      const result = (await request('/api/magpie-test', 'POST', { baseUrl, ...(apiKey.trim() === '' ? {} : { apiKey }) })) as { count: number }
+      const result = (await request('/api/magpie-test', 'POST', { baseUrl, ...(apiKey.trim() === '' ? {} : { apiKey }) }, { account: owner, signal: writes.signal })) as { count: number }
       setNotice(text('testOk', { count: result.count }))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
@@ -685,6 +823,8 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
 
   /** MCP 卡片的连接目标是否就绪（地址+Key 都在）——决定能否勾选启用。 */
   const mcpReadyToEnable = hasApiKey && baseUrl.trim() !== ''
+  /** 技能同步只用已保存的网关地址与 Key；表单里尚未保存的输入不算。 */
+  const skillsReady = hasApiKey && baseUrl.trim() !== ''
   /** MCP 工具集的连接状态文案（更细，显示在卡片正文）。 */
   const mcpConnectionLine = (): string => {
     if (!mcpRegistered) return text('mcpHintDisabled')
@@ -723,6 +863,17 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
             : mcpStatus?.state === 'failed'
               ? { text: text('statusUnavailable') }
               : { text: text('statusOn'), on: true }
+  /** 技能同步卡片标题右侧：自动检查开启时提示会在启动时检查。 */
+  const skillsCardStatus: { text: string; on?: boolean } | undefined = !loaded
+    ? undefined
+    : skillsAutoCheck
+      ? { text: text('skillsStatusAuto'), on: true }
+      : { text: text('skillsStatusManual') }
+  const keptModified = skillsResult === undefined ? [] : keptNames(skillsResult, 'modified')
+  const keptRemovedModified = skillsResult === undefined ? [] : keptNames(skillsResult, 'removed-modified')
+  const keptYours = skillsResult === undefined ? [] : keptNames(skillsResult, 'yours')
+  const keptOtherSource = skillsResult === undefined ? [] : keptNames(skillsResult, 'other-source')
+  const keptLink = skillsResult === undefined ? [] : keptNames(skillsResult, 'link')
 
   return (
     <section style={css.section}>
@@ -763,7 +914,7 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
           <Input type="password" value={apiKey} placeholder={text(hasApiKey ? 'apiKeySavedPlaceholder' : 'apiKeyPlaceholder')} disabled={working} onChange={(event: { currentTarget: { value: string } }) => { credentialEdits.current++; setNotice(undefined); setApiKey(event.currentTarget.value) }} />
         </div>
         <div style={css.row}>
-          <Button variant="primary" disabled={!loaded || working || incomplete} onClick={() => void save()}>
+          <Button variant="primary" disabled={!loaded || working || incomplete || skillsBusy || webKeyStatus === 'saving'} onClick={() => void save()}>
             {busy === 'saving' ? text('saving') : text('save')}
           </Button>
           <Button variant="outline" disabled={working || incomplete} onClick={() => void testConnection()}>
@@ -958,6 +1109,21 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
             </span>
           </span>
         </label>
+        {mcpEnabled ? (
+          <label style={css.switchRow}>
+            <input
+              type="checkbox"
+              style={css.switchBox}
+              checked={mcpHideGetSkill}
+              disabled={!loaded || mcpSavingHide || !mcpAvailable}
+              onChange={(event: { currentTarget: { checked: boolean } }) => toggleMcpHideGetSkill(event.currentTarget.checked)}
+            />
+            <span style={css.switchText}>
+              <span style={css.switchLabel}>{text('mcpHideGetSkill')}</span>
+              <span style={css.switchHint}>{text('mcpHideGetSkillHint')}</span>
+            </span>
+          </label>
+        ) : null}
         {mcpEnabled && mcpServerError !== undefined ? (
           <p role="alert" style={css.error}>
             {text('mcpStatusFailed', { message: mcpServerError })}
@@ -993,6 +1159,107 @@ function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
           </p>
         )}
         {mcpNotice === undefined ? null : <p style={css.ok}>{mcpNotice}</p>}
+      </CollapsibleCard>
+
+      <CollapsibleCard
+        title={text('skills')}
+        status={skillsCardStatus?.text}
+        statusOn={skillsCardStatus?.on}
+        open={skillsOpen}
+        onToggle={() => setSkillsOpen((open) => !open)}
+      >
+        <p style={css.hint}>{text('skillsIntro')}</p>
+        <div style={css.field}>
+          <span style={css.label}>{text('skillsDirMode')}</span>
+          <select
+            style={css.select}
+            value={skillsDirMode}
+            disabled={!loaded || working || skillsBusy || skillsSavingDir || skillsDirSource === 'env'}
+            onChange={(event: { currentTarget: { value: string } }) =>
+              changeSkillsDirMode(event.currentTarget.value === 'agents' ? 'agents' : 'dsh')
+            }
+          >
+            <option value="dsh">{text('skillsDirModeDsh')}</option>
+            <option value="agents">{text('skillsDirModeAgents')}</option>
+          </select>
+          <p style={css.hint}>
+            {skillsDirSource === 'env'
+              ? text('skillsDirEnvOverride')
+              : skillsDirMode === 'agents'
+                ? text('skillsDirModeAgentsHint')
+                : text('skillsDirModeDshHint')}
+          </p>
+          {skillsDirError === undefined ? null : (
+            <p role="alert" style={css.error}>
+              {skillsDirError}
+            </p>
+          )}
+        </div>
+        {skillsDirs.length > 0 ? <p style={css.hint}>{text('skillsTargetDirs', { dirs: skillsDirs.join(', ') })}</p> : null}
+        <div style={css.row}>
+          <Button
+            variant="outline"
+            disabled={!loaded || working || skillsBusy || skillsSavingDir || !skillsReady}
+            onClick={() => syncSkillsNow()}
+          >
+            {skillsBusy ? text('skillsSyncing') : text('skillsSyncNow')}
+          </Button>
+        </div>
+        <label style={css.switchRow}>
+          <input
+            type="checkbox"
+            style={css.switchBox}
+            checked={skillsAutoCheck}
+            disabled={!loaded || skillsSavingAuto || !skillsReady}
+            onChange={(event: { currentTarget: { checked: boolean } }) => toggleSkillsAutoCheck(event.currentTarget.checked)}
+          />
+          <span style={css.switchText}>
+            <span style={css.switchLabel}>{text('skillsAutoCheck')}</span>
+            <span style={css.switchHint}>
+              {skillsReady ? text('skillsAutoCheckHint') : text('skillsNeedsCredentials')}
+            </span>
+          </span>
+        </label>
+        {skillsError === undefined ? null : (
+          <p role="alert" style={css.error}>
+            {text('skillsFailed', { message: skillsError })}
+          </p>
+        )}
+        {skillsAutoError === undefined ? null : (
+          <p role="alert" style={css.error}>
+            {skillsAutoError}
+          </p>
+        )}
+        {skillsResult === undefined ? null : (
+          <>
+            <p style={css.ok}>
+              {text('skillsSummary', {
+                pulled: skillsResult.pulled.length,
+                removed: skillsResult.removed.length,
+                kept: skillsResult.kept.length,
+                total: skillsResult.total,
+              })}
+            </p>
+            {skillsResult.tooBig.length > 0 ? (
+              <p style={css.hint}>{text('skillsTooBig', { names: skillsResult.tooBig.join(', ') })}</p>
+            ) : null}
+            {keptModified.length > 0 ? (
+              <p style={css.hint}>{text('skillsKeptModified', { names: keptModified.join(', ') })}</p>
+            ) : null}
+            {keptRemovedModified.length > 0 ? (
+              <p style={css.hint}>{text('skillsKeptRemovedModified', { names: keptRemovedModified.join(', ') })}</p>
+            ) : null}
+            {keptYours.length > 0 ? (
+              <p style={css.hint}>{text('skillsKeptYours', { names: keptYours.join(', ') })}</p>
+            ) : null}
+            {keptOtherSource.length > 0 ? (
+              <p style={css.hint}>{text('skillsKeptOtherSource', { names: keptOtherSource.join(', ') })}</p>
+            ) : null}
+            {keptLink.length > 0 ? (
+              <p style={css.hint}>{text('skillsKeptLink', { names: keptLink.join(', ') })}</p>
+            ) : null}
+          </>
+        )}
       </CollapsibleCard>
 
       {unsaved ? <p role="status" style={css.hint}>{text('saveBeforeModels')}</p> : null}

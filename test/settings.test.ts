@@ -10,6 +10,7 @@ import {
   migrateLegacySettings,
   normalizeEnabledModels,
   normalizePageSettings,
+  normalizeSkillsDirMode,
   resolveEffectiveEndpoint,
   resolveEffectiveSearchSettings,
 } from '../src/settings.ts'
@@ -73,6 +74,30 @@ test('normalizePageSettings accepts the MCP toggle and refuses non-booleans', ()
   // Absent stays absent so an old document reads as "off" and never starts the hub.
   assert.equal('mcpEnabled' in normalizePageSettings({}), false)
   assert.throws(() => normalizePageSettings({ mcpEnabled: 'yes' }), /boolean/)
+})
+
+test('normalizePageSettings accepts the hide-get_skill toggle and refuses non-booleans', () => {
+  assert.deepEqual(normalizePageSettings({ mcpHideGetSkill: true }), { mcpHideGetSkill: true })
+  assert.deepEqual(normalizePageSettings({ mcpHideGetSkill: false }), { mcpHideGetSkill: false })
+  assert.equal('mcpHideGetSkill' in normalizePageSettings({ apiKey: 'k' }), false)
+  assert.throws(() => normalizePageSettings({ mcpHideGetSkill: 'yes' }), /boolean/)
+})
+
+test('normalizePageSettings accepts the skills startup toggle and refuses non-booleans', () => {
+  assert.deepEqual(normalizePageSettings({ skillsAutoCheck: true }), { skillsAutoCheck: true })
+  assert.deepEqual(normalizePageSettings({ skillsAutoCheck: false }), { skillsAutoCheck: false })
+  // Absent stays absent so an old document reads as "off" (manual sync only).
+  assert.equal('skillsAutoCheck' in normalizePageSettings({ apiKey: 'k' }), false)
+  assert.throws(() => normalizePageSettings({ skillsAutoCheck: 'yes' }), /boolean/)
+})
+
+test('normalizePageSettings validates the skill directory mode and keeps absent as default', () => {
+  assert.deepEqual(normalizePageSettings({ skillsDirMode: 'dsh' }), { skillsDirMode: 'dsh' })
+  assert.deepEqual(normalizePageSettings({ skillsDirMode: 'agents' }), { skillsDirMode: 'agents' })
+  assert.equal('skillsDirMode' in normalizePageSettings({ apiKey: 'k' }), false)
+  assert.equal(normalizeSkillsDirMode('agents'), 'agents')
+  assert.throws(() => normalizePageSettings({ skillsDirMode: 'custom' }), /skillsDirMode must be one of/)
+  assert.throws(() => normalizePageSettings({ skillsDirMode: 1 }), /skillsDirMode must be one of/)
 })
 
 test('normalizePageSettings 校验并规范化网页搜索字段，resolveEffectiveSearchSettings 按字段覆盖', () => {

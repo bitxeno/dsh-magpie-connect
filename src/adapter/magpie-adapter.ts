@@ -11,10 +11,12 @@ import { toStreamChunks, type HarnessChunk, type PiEvent } from './events.ts'
 import {
   contentHasImage,
   contentHasRetainedImage,
+  requestImageTarget,
   toPiContext,
   toPiContextWithImages,
   type AttachmentStore,
   type HarnessGenerateOptions,
+  type ImageAttachmentRef,
 } from './messages.ts'
 import { withStallTimeout } from './watchdog.ts'
 
@@ -24,7 +26,7 @@ import { withStallTimeout } from './watchdog.ts'
  * Responses API for responses-only models (Muse Spark / Codex / Grok lanes).
  *
  * Adapter contract: dsh-llm LlmAdapter (providerInfo/providerRetryPolicy/
- * imageRequestPricing/listModels/resolveModel/prepareCall/stream) —
+ * imageRequestPricing/imageRequestTarget/listModels/resolveModel/prepareCall/stream) —
  * structural, no host import.
  *
  * Images resolve through the harness attachment service; thinking levels come
@@ -305,6 +307,11 @@ export class MagpieAdapter {
     return undefined
   }
 
+  /** Use the same projection for the host's image budget and the wire request. */
+  imageRequestTarget(_provider: string, _model: string, image: ImageAttachmentRef): ReturnType<typeof requestImageTarget> {
+    return requestImageTarget(image)
+  }
+
   /**
    * Picker label: the catalog's `<group>/<display_name>` label
    * (e.g. "Codex/GPT-6-Luna"); the group comes from `magpie_label` or falls
@@ -407,6 +414,7 @@ export class MagpieAdapter {
    */
   async *stream(options: HarnessGenerateOptions): AsyncGenerator<HarnessChunk> {
     const baseUrl = this.#requireBaseUrl()
+    const apiKey = this.#wireApiKey()
     const endpoints = this.#catalog.getEntry?.(options.model)?.nativeEndpoints ?? []
     // An offloaded occurrence is still an image block, so `hasImage` must see
     // it: the history is not image-free just because the surface dropped the
@@ -419,6 +427,11 @@ export class MagpieAdapter {
     const context = hasImage && contentHasRetainedImage(options.messages)
       ? await this.#imageContext(options, endpoints)
       : toPiContext(options, endpoints)
+    // A settings change during attachment I/O must not pair one gateway's
+    // model URL with another gateway's credential or attachment payload.
+    if (hasImage && (baseUrl !== this.#requireBaseUrl() || apiKey !== this.#wireApiKey())) {
+      throw new Error('Magpie connection changed while reading attachments. Retry the request.')
+    }
     const model = toPiModel(this.#providerId, baseUrl, options.model, this.#catalog)
     // Linked controller: the watchdog aborts the upstream on stall, while a
     // harness abort (user stop / host timeout) still propagates through.
@@ -431,7 +444,7 @@ export class MagpieAdapter {
     }
     try {
       const events = withStallTimeout(
-        this.#eventsFor(options, context, model, controller.signal) as AsyncIterable<PiEvent>,
+        this.#eventsFor(options, context, model, controller.signal, apiKey) as AsyncIterable<PiEvent>,
         { firstEventTimeoutMs: this.#firstEventTimeoutMs, idleTimeoutMs: this.#idleTimeoutMs },
         { model: options.model, onTimeout: () => controller.abort() },
       )
@@ -454,6 +467,7 @@ export class MagpieAdapter {
     context: ReturnType<typeof toPiContext>,
     model: ReturnType<typeof toPiModel>,
     signal: AbortSignal,
+    apiKey: string,
   ): unknown {
     // Single dispatch through `provider.stream` with our own clamped effort:
     // gateway extensions (`none`/`ultra`) ride verbatim, known levels ride
@@ -468,7 +482,7 @@ export class MagpieAdapter {
     // (the `agent == "dsh"` ones) never see them as DSH's.
     const sessionId = typeof options.sessionId === 'string' ? options.sessionId : undefined
     return this.#provider.stream(model, context as unknown as Context, {
-      apiKey: this.#wireApiKey(),
+      apiKey,
       signal,
       maxRetries: this.#maxRetries,
       timeoutMs: this.#timeoutMs,

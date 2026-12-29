@@ -1,13 +1,13 @@
 import { ModelCatalog } from './catalog.ts';
 import { type HarnessChunk, type PiEvent } from './events.ts';
-import { type AttachmentStore, type HarnessGenerateOptions } from './messages.ts';
+import { requestImageTarget, type AttachmentStore, type HarnessGenerateOptions, type ImageAttachmentRef } from './messages.ts';
 /**
  * Magpie gateway adapter: registers as a DSH LlmAdapter and streams
  * directly from the configured API root (e.g. `…/v1`) — chat completions for most models plus the
  * Responses API for responses-only models (Muse Spark / Codex / Grok lanes).
  *
  * Adapter contract: dsh-llm LlmAdapter (providerInfo/providerRetryPolicy/
- * imageRequestPricing/listModels/resolveModel/prepareCall/stream) —
+ * imageRequestPricing/imageRequestTarget/listModels/resolveModel/prepareCall/stream) —
  * structural, no host import.
  *
  * Images resolve through the harness attachment service; thinking levels come
@@ -128,6 +128,8 @@ export declare class MagpieAdapter {
      * base-class default we declare no per-route pricing.
      */
     imageRequestPricing(_provider: string, _model: string): undefined;
+    /** Use the same projection for the host's image budget and the wire request. */
+    imageRequestTarget(_provider: string, _model: string, image: ImageAttachmentRef): ReturnType<typeof requestImageTarget>;
     /** Advisory catalog for the DSH model picker (deduped; dsh-llm rejects duplicates). */
     listModels(provider: string): Array<{
         provider: string;

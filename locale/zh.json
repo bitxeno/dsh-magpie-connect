@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Magpie 网关",
+    "description": "把 DSH 接入 Magpie 模型网关，使用支持图片输入与思考档位的网关模型，并按需启用网页搜索与 MCP 工具。在「设置 → Magpie 网关」中配置。"
+  }
+}

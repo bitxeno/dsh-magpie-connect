@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer, type Server } from 'node:http'
-import { mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os, { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -11,13 +11,16 @@ import {
   MODELS_API,
   SEARCH_TEST_API,
   SETTINGS_API,
+  SKILLS_SYNC_API,
   TEST_API,
   __resetSettingsRoutes,
   type CandidateRow,
   type PluginContext,
 } from '../src/index.ts'
+import { resolveSkillDirs, skillDirSource } from '../src/skills-sync.ts'
 import type { WebSearchProvider } from '../src/search.ts'
 import { enabledAfterAdopt } from '../src/client/model-visibility.ts'
+import { buildSkillsArchive } from './skills-archive-fixture.ts'
 
 const gatewayBody = {
   data: [
@@ -310,9 +313,14 @@ test('apply registers the adapter and serves settings/models/test routes', async
     mcpMode: 'direct',
     mcpHubToolCount: 0,
     mcpRegisteredCount: 0,
+    mcpHideGetSkill: false,
     searchMode: 'mcp',
     searchModel: '',
     searchMaxUses: 5,
+    skillsAutoCheck: false,
+    skillsDirMode: 'dsh',
+    skillsDirSource: skillDirSource(),
+    skillsDirs: resolveSkillDirs(),
     searchActive: false,
     searchProviderId: 'dsh-magpie-connect',
     searchRegistered: false,
@@ -421,6 +429,79 @@ test('an unreadable first read fails closed and can be retried after repair', as
   assert.equal((retried.payload as { value: { baseUrl: string } }).value.baseUrl, origin)
 })
 
+test('guarded discovery and background refresh share the canonical plugin-config endpoint', async t => {
+  const key = crypto.randomUUID()
+  const calls: { url: string; auth: string | null }[] = []
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const req = new Request(input, init)
+    calls.push({ url: req.url, auth: req.headers.get('authorization') })
+    return Response.json(gatewayBody)
+  })
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  apply(ctx, {
+    baseUrl: 'https://Gateway.Example.COM:443/Team/v1///', apiKey: `  ${key}\n`,
+    dataDir: mkdtempSync(join(tmpdir(), 'magpie-normalized-')), refreshSeconds: 3600,
+  })
+  t.after(() => { for (const dispose of ctx.disposers) dispose() })
+  const read = ctx.routes.find(entry => entry.path === SETTINGS_API)!
+  const snapshot = await read.fetch(new Request('http://internal' + SETTINGS_API, {
+    headers: { 'x-magpie-models-revision': 'none' },
+  }))
+  const { value } = await snapshot.json() as { value: { account: string; baseUrl: string } }
+  assert.match(value.account, /^[0-9a-f]{32}$/)
+  const route = ctx.routes.find(entry => entry.path === DISCOVER_API)!
+  const discover = (body: object) => route.fetch(new Request('http://internal' + DISCOVER_API, {
+    method: 'POST', headers: { 'x-magpie-account': value.account }, body: JSON.stringify(body),
+  }))
+  const response = await discover({})
+  assert.equal(response.status, 200)
+  assert.equal((await response.json() as { value: { count: number } }).value.count, 2)
+  assert.equal(value.baseUrl, 'https://gateway.example.com/Team/v1')
+  assert.ok(!JSON.stringify(value).includes(key))
+  assert.equal((await discover({ baseUrl: value.baseUrl + '/', apiKey: ` ${key} ` })).status, 200)
+  assert.ok(calls.length >= 3, 'warm-up and both explicit discoveries reached the gateway')
+  assert.ok(calls.every(call => call.url === value.baseUrl + '/models' && call.auth === `Bearer ${key}`))
+  const before = calls.length
+  assert.equal((await discover({ baseUrl: 'https://gateway.example.com/team/v1' })).status, 409)
+  assert.equal((await discover({ apiKey: crypto.randomUUID() })).status, 409)
+  assert.equal(calls.length, before, 'different credentials must not be probed')
+})
+
+test('a stale form or a changed origin cannot borrow saved credentials', async t => {
+  const a = 'https://old.example/v1', b = 'https://new.example/v1'
+  const seen: string[] = []
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const req = new Request(input, init)
+    seen.push(req.url)
+    return Response.json(gatewayBody)
+  })
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-origins-'))
+  apply(ctx, { dataDir: dir, baseUrl: a, apiKey: crypto.randomUUID() })
+  t.after(() => { for (const dispose of ctx.disposers) dispose() })
+  const read = ctx.routes.find(r => r.path === SETTINGS_API)!
+  const initial = await read.fetch(new Request('http://internal' + SETTINGS_API, { headers: { 'x-magpie-models-revision': 'none' } }))
+  const { value: { account } } = await initial.json() as { value: { account: string } }
+  const send = (path: string, body: object, owner?: string) => ctx.routes.find(r => r.path === path)!.fetch(
+    new Request('http://internal' + path, { method: 'POST', headers: owner ? { 'x-magpie-account': owner } : {}, body: JSON.stringify(body) }),
+  )
+  const webKey = crypto.randomUUID()
+  assert.equal((await send(SETTINGS_API, {webKey}, account)).status, 200)
+  const probes = [TEST_API, SEARCH_TEST_API, MCP_TEST_API, DISCOVER_API]
+  const before = seen.length
+  for (const path of [...probes, SETTINGS_API]) assert.equal((await send(path, { baseUrl: b, apiKey: ' ' })).ok, false)
+  assert.equal(seen.length, before)
+  const saved = await send(SETTINGS_API, { baseUrl: b, apiKey: crypto.randomUUID() }, account)
+  assert.equal(saved.status, 200)
+  assert.equal((await saved.json() as {value: {hasWebKey: boolean}}).value.hasWebKey, false)
+  assert.ok(!readFileSync(join(dir, 'settings.json'), 'utf8').includes(webKey))
+  const after = seen.length
+  for (const path of [...probes, SKILLS_SYNC_API]) assert.equal((await send(path, { baseUrl: a }, account)).status, 409)
+  assert.equal(seen.length, after)
+})
+
 test('a selection cannot be discovered with unsaved credentials or applied after switching accounts', async t => {
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
@@ -471,9 +552,14 @@ test('POST settings persists the allowlist, narrows the picker, and validates', 
     mcpMode: 'direct',
     mcpHubToolCount: 0,
     mcpRegisteredCount: 0,
+    mcpHideGetSkill: false,
     searchMode: 'mcp',
     searchModel: '',
     searchMaxUses: 5,
+    skillsAutoCheck: false,
+    skillsDirMode: 'dsh',
+    skillsDirSource: skillDirSource(),
+    skillsDirs: resolveSkillDirs(),
     searchActive: false,
     searchProviderId: 'dsh-magpie-connect',
     searchRegistered: false,
@@ -541,9 +627,14 @@ test('an autosave that sends only enabledModels leaves credentials untouched', a
     mcpMode: 'direct',
     mcpHubToolCount: 0,
     mcpRegisteredCount: 0,
+    mcpHideGetSkill: false,
     searchMode: 'mcp',
     searchModel: '',
     searchMaxUses: 5,
+    skillsAutoCheck: false,
+    skillsDirMode: 'dsh',
+    skillsDirSource: skillDirSource(),
+    skillsDirs: resolveSkillDirs(),
     searchActive: false,
     searchProviderId: 'dsh-magpie-connect',
     searchRegistered: false,
@@ -1293,6 +1384,37 @@ test('同时提交搜索配置与开关时保证原子性：mutate 失败不写 
   assert.equal(ctxB.webConfig.searchProvider, 'deepseek-search-api', 'store.save 失败后 web.searchProvider 必须回滚到原值')
 })
 
+test('disabling MCP invalidates a pending tool listing', async t => {
+  let ready!: () => void, release!: () => void
+  const started = new Promise<void>(resolve => { ready = resolve })
+  const wait = new Promise<void>(resolve => { release = resolve })
+  const server = createServer(async (req, res) => {
+    res.setHeader('content-type', 'application/json')
+    if (req.url?.endsWith('/models')) return res.end(JSON.stringify(gatewayBody))
+    let text = ''
+    for await (const chunk of req) text += chunk
+    const body = JSON.parse(text || '{}') as { method?: string; id?: number }
+    if (body.method !== 'tools/list') { res.writeHead(202); res.end(); return }
+    ready()
+    await wait
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { tools: [{ name: 'demo__late' }] } }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => { release(); server.closeAllConnections(); server.close() })
+  const address = server.address()
+  assert.ok(address && typeof address === 'object')
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  apply(ctx, { baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKey: crypto.randomUUID(), dataDir: mkdtempSync(join(tmpdir(), 'magpie-mcp-delay-')) })
+  t.after(() => { for (const dispose of ctx.disposers) dispose() })
+  const enabled = callRoute(ctx.routes, SETTINGS_API, 'POST', { mcpEnabled: true })
+  await Promise.race([started, enabled.then(() => { throw new Error('expected a pending tools/list') })])
+  assert.equal((await callRoute(ctx.routes, SETTINGS_API, 'POST', { mcpEnabled: false })).status, 200)
+  release()
+  await enabled
+  assert.equal(ctx.registeredTools.size, 0)
+})
+
 test('MCP tools stay off until enabled; small hubs register direct, large hubs go on-demand', async (t) => {
   // A hub that lists a given number of tools; answers bare tools/list (no session).
   const makeHub = (toolNames: string[]) => {
@@ -1547,4 +1669,353 @@ test('the agent address is used everywhere and passed through; an older Magpie t
   const oldView = (onOld.payload as { value: Record<string, unknown> }).value
   assert.equal(oldView.mcpMode, 'on-demand')
   assert.equal(oldView.mcpAddress, 'all')
+})
+
+test('skills sync route uses the saved gateway credentials, persists the startup toggle, and reports results', async (t) => {
+  const archive = buildSkillsArchive({
+    alpha: { files: { 'SKILL.md': '# Alpha\n', 'bin/run.sh': { data: '#!/bin/sh\n', mode: 0o755 } } },
+  })
+  let seenPath = ''
+  let seenAuthorization: string | undefined
+  let deny = false
+  const server = createServer((req, res) => {
+    if (req.url === '/v1/magpie/skills.tar.gz') {
+      seenPath = req.url
+      seenAuthorization = req.headers.authorization
+      if (deny) {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'skills are given only to another computer' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/gzip' })
+      res.end(archive)
+      return
+    }
+    if (req.url === '/models' || req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(gatewayBody))
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const address = server.address()
+  assert.ok(address && typeof address === 'object')
+  const origin = `http://127.0.0.1:${address.port}`
+
+  const skillsDir = mkdtempSync(join(tmpdir(), 'magpie-skills-route-'))
+  const previous = process.env.MAGPIE_SKILLS_DIRS
+  process.env.MAGPIE_SKILLS_DIRS = skillsDir
+  t.after(() => {
+    if (previous === undefined) delete process.env.MAGPIE_SKILLS_DIRS
+    else process.env.MAGPIE_SKILLS_DIRS = previous
+  })
+
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-skills-route-data-'))
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  apply(ctx, { baseUrl: `${origin}/v1`, apiKey: 'saved-key', refreshSeconds: 3600, dataDir: dir })
+  await settled()
+
+  const before = await callRoute(ctx.routes, SETTINGS_API, 'GET')
+  const beforeValue = (before.payload as { value: Record<string, unknown> }).value
+  assert.equal(beforeValue.skillsAutoCheck, false)
+  assert.equal(beforeValue.skillsDirMode, 'dsh')
+  assert.equal(beforeValue.skillsDirSource, 'env')
+  assert.deepEqual(beforeValue.skillsDirs, [skillsDir])
+
+  const toggled = await callRoute(ctx.routes, SETTINGS_API, 'POST', { skillsAutoCheck: true })
+  assert.equal((toggled.payload as { ok: boolean }).ok, true)
+  assert.equal((toggled.payload as { value: { skillsAutoCheck: boolean } }).value.skillsAutoCheck, true)
+  const persisted = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as { skillsAutoCheck?: boolean }
+  assert.equal(persisted.skillsAutoCheck, true)
+
+  const synced = await callRoute(ctx.routes, SKILLS_SYNC_API, 'POST')
+  assert.equal(synced.status, 200)
+  assert.equal(seenPath, '/v1/magpie/skills.tar.gz')
+  assert.equal(seenAuthorization, 'Bearer saved-key')
+  const result = (synced.payload as { value: Record<string, unknown> }).value
+  assert.equal(result.base, origin)
+  assert.deepEqual(result.pulled, [join(skillsDir, 'alpha')])
+  assert.equal(result.total, 1)
+  assert.equal(readFileSync(join(skillsDir, 'alpha', 'SKILL.md'), 'utf8'), '# Alpha\n')
+
+  // A gateway refusal is an error response, and the pulled copy stays as it was.
+  deny = true
+  const refused = await callRoute(ctx.routes, SKILLS_SYNC_API, 'POST')
+  assert.equal(refused.status, 500)
+  assert.equal((refused.payload as { ok: boolean }).ok, false)
+  assert.match((refused.payload as { error: string }).error, /HTTP 403.*skills are given only/)
+  assert.equal(readFileSync(join(skillsDir, 'alpha', 'SKILL.md'), 'utf8'), '# Alpha\n')
+})
+
+test('startup skills check is off by default and runs in the background when enabled', async (t) => {
+  const archive = buildSkillsArchive({ alpha: { files: { 'SKILL.md': '# Alpha\n' } } })
+  let skillsRequests = 0
+  const server = createServer((req, res) => {
+    if (req.url === '/v1/magpie/skills.tar.gz') {
+      skillsRequests += 1
+      res.writeHead(200, { 'content-type': 'application/gzip' })
+      res.end(archive)
+      return
+    }
+    if (req.url === '/models' || req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(gatewayBody))
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const address = server.address()
+  assert.ok(address && typeof address === 'object')
+  const origin = `http://127.0.0.1:${address.port}`
+
+  const skillsDir = mkdtempSync(join(tmpdir(), 'magpie-skills-startup-'))
+  const previous = process.env.MAGPIE_SKILLS_DIRS
+  process.env.MAGPIE_SKILLS_DIRS = skillsDir
+  t.after(() => {
+    if (previous === undefined) delete process.env.MAGPIE_SKILLS_DIRS
+    else process.env.MAGPIE_SKILLS_DIRS = previous
+  })
+
+  // Default: no saved toggle, so startup never touches the skills endpoint.
+  __resetSettingsRoutes()
+  const offCtx = stubContext()
+  apply(offCtx, { baseUrl: `${origin}/v1`, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-skills-off-')) })
+  await settled()
+  assert.equal(skillsRequests, 0)
+  assert.equal(existsSync(join(skillsDir, 'alpha')), false)
+
+  // Enabled: the saved document turns the startup check on.
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-skills-on-'))
+  writeFileSync(
+    join(dir, 'settings.json'),
+    JSON.stringify({ baseUrl: `${origin}/v1`, apiKey: 'test-key', skillsAutoCheck: true }),
+    'utf8',
+  )
+  __resetSettingsRoutes()
+  const onCtx = stubContext()
+  apply(onCtx, { baseUrl: 'http://127.0.0.1:1', apiKey: '', refreshSeconds: 3600, dataDir: dir })
+  for (let attempt = 0; attempt < 100 && !existsSync(join(skillsDir, 'alpha', 'SKILL.md')); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.equal(skillsRequests, 1)
+  assert.equal(readFileSync(join(skillsDir, 'alpha', 'SKILL.md'), 'utf8'), '# Alpha\n')
+})
+
+test('skills directory mode switches between the DSH folder and the global agents folder', async (t) => {
+  const archive = buildSkillsArchive({ alpha: { files: { 'SKILL.md': '# Alpha\n' } } })
+  const server = createServer((req, res) => {
+    if (req.url === '/v1/magpie/skills.tar.gz') {
+      res.writeHead(200, { 'content-type': 'application/gzip' })
+      res.end(archive)
+      return
+    }
+    if (req.url === '/models' || req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(gatewayBody))
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const address = server.address()
+  assert.ok(address && typeof address === 'object')
+  const origin = `http://127.0.0.1:${address.port}`
+
+  const dshHome = mkdtempSync(join(tmpdir(), 'magpie-dsh-home-'))
+  const agentsHome = mkdtempSync(join(tmpdir(), 'magpie-agents-home-'))
+  const previous = {
+    DSH_HOME: process.env.DSH_HOME,
+    DSH_AGENTS_HOME: process.env.DSH_AGENTS_HOME,
+    MAGPIE_SKILLS_DIRS: process.env.MAGPIE_SKILLS_DIRS,
+  }
+  delete process.env.MAGPIE_SKILLS_DIRS
+  process.env.DSH_HOME = dshHome
+  process.env.DSH_AGENTS_HOME = agentsHome
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-skills-dir-mode-'))
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  apply(ctx, { baseUrl: `${origin}/v1`, apiKey: 'test-key', refreshSeconds: 3600, dataDir: dir })
+  await settled()
+
+  const initial = await callRoute(ctx.routes, SETTINGS_API, 'GET')
+  const initialValue = (initial.payload as { value: Record<string, unknown> }).value
+  assert.equal(initialValue.skillsDirMode, 'dsh')
+  assert.equal(initialValue.skillsDirSource, 'setting')
+  assert.deepEqual(initialValue.skillsDirs, [join(dshHome, 'skills')])
+
+  // Switching to the global folder resolves <agentsHome>/skills immediately.
+  const switched = await callRoute(ctx.routes, SETTINGS_API, 'POST', { skillsDirMode: 'agents' })
+  assert.equal((switched.payload as { ok: boolean }).ok, true)
+  const switchedValue = (switched.payload as { value: Record<string, unknown> }).value
+  assert.equal(switchedValue.skillsDirMode, 'agents')
+  assert.equal(switchedValue.skillsDirSource, 'setting')
+  assert.deepEqual(switchedValue.skillsDirs, [join(agentsHome, 'skills')])
+  const persisted = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as { skillsDirMode?: string }
+  assert.equal(persisted.skillsDirMode, 'agents')
+
+  // Manual sync now writes only into the global folder.
+  const synced = await callRoute(ctx.routes, SKILLS_SYNC_API, 'POST')
+  assert.equal(synced.status, 200)
+  assert.deepEqual((synced.payload as { value: { pulled: string[] } }).value.pulled, [
+    join(agentsHome, 'skills', 'alpha'),
+  ])
+  assert.equal(readFileSync(join(agentsHome, 'skills', 'alpha', 'SKILL.md'), 'utf8'), '# Alpha\n')
+  assert.equal(existsSync(join(dshHome, 'skills', 'alpha')), false)
+
+  // Unknown modes are refused rather than silently falling back.
+  const bad = await callRoute(ctx.routes, SETTINGS_API, 'POST', { skillsDirMode: 'custom' })
+  assert.equal((bad.payload as { ok: boolean }).ok, false)
+  assert.match((bad.payload as { error: string }).error, /skillsDirMode/)
+})
+
+test('MCP get_skill can be hidden live in direct mode and blocked through call_tool in on-demand mode', async (t) => {
+  const makeHub = (toolNames: string[], state: { called: boolean }) => {
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+      req.on('end', () => {
+        if (req.url === '/models' || req.url === '/v1/models') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(gatewayBody))
+          return
+        }
+        if (req.url !== '/mcp/magpie/hub' && req.url !== '/mcp/magpie/hub/dsh') {
+          res.writeHead(404)
+          res.end('not found')
+          return
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+          id?: number
+          method?: string
+          params?: { name?: string }
+        }
+        if (body.method === 'initialize') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id ?? null,
+              result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'magpie', version: '1' } },
+            }),
+          )
+          return
+        }
+        if (body.method === 'notifications/initialized') {
+          res.writeHead(202)
+          res.end()
+          return
+        }
+        if (body.method === 'tools/list') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id ?? null,
+              result: { tools: toolNames.map((name) => ({ name })) },
+            }),
+          )
+          return
+        }
+        if (body.method === 'tools/call') {
+          state.called = true
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id ?? null,
+              result: { content: [{ type: 'text', text: `ran ${body.params?.name ?? ''}` }] },
+            }),
+          )
+          return
+        }
+        res.writeHead(202)
+        res.end()
+      })
+    })
+    return server
+  }
+
+  // --- direct mode: get_skill is registered by default, then disappears live ---
+  const smallState = { called: false }
+  const small = makeHub(['a__one', 'get_skill', 'b__two'], smallState)
+  await new Promise<void>((resolve) => small.listen(0, '127.0.0.1', resolve))
+  t.after(() => small.close())
+  const smallAddr = small.address()
+  assert.ok(smallAddr && typeof smallAddr === 'object')
+  const smallOrigin = `http://127.0.0.1:${smallAddr.port}`
+
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-hide-get-skill-'))
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  apply(ctx, { baseUrl: `${smallOrigin}/v1`, apiKey: 'gw-secret', refreshSeconds: 3600, dataDir: dir })
+  await settled()
+
+  const before = (await callRoute(ctx.routes, SETTINGS_API, 'GET')).payload as { value: Record<string, unknown> }
+  assert.equal(before.value.mcpHideGetSkill, false)
+  await callRoute(ctx.routes, SETTINGS_API, 'POST', { mcpEnabled: true })
+  await settled()
+  assert.ok(ctx.registeredTools.has('mcp__magpie__get_skill'))
+  assert.equal(ctx.registeredTools.size, 3)
+
+  const hidden = await callRoute(ctx.routes, SETTINGS_API, 'POST', { mcpHideGetSkill: true })
+  await settled()
+  assert.equal((hidden.payload as { ok: boolean }).ok, true)
+  const hiddenValue = (hidden.payload as { value: Record<string, unknown> }).value
+  assert.equal(hiddenValue.mcpHideGetSkill, true)
+  assert.equal(hiddenValue.mcpRegisteredCount, 2)
+  assert.deepEqual([...ctx.registeredTools.keys()].sort(), ['mcp__magpie__a__one', 'mcp__magpie__b__two'])
+  const persisted = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as { mcpHideGetSkill?: boolean }
+  assert.equal(persisted.mcpHideGetSkill, true)
+
+  // The test probe reports the same hidden view.
+  const probe = await callRoute(ctx.routes, MCP_TEST_API, 'POST', { baseUrl: `${smallOrigin}/v1`, apiKey: 'gw-secret' })
+  const probeValue = (probe.payload as { value: { toolCount: number; toolNames: string[] } }).value
+  assert.equal(probeValue.toolCount, 2)
+  assert.deepEqual(probeValue.toolNames, ['a__one', 'b__two'])
+
+  // Restoring the option brings get_skill back without a restart.
+  await callRoute(ctx.routes, SETTINGS_API, 'POST', { mcpHideGetSkill: false })
+  await settled()
+  assert.ok(ctx.registeredTools.has('mcp__magpie__get_skill'))
+
+  // --- on-demand mode: call_tool refuses the get_skill bypass ---
+  const bigState = { called: false }
+  const big = makeHub(['get_skill', ...Array.from({ length: 11 }, (_, i) => `srv__t${i}`)], bigState)
+  await new Promise<void>((resolve) => big.listen(0, '127.0.0.1', resolve))
+  t.after(() => big.close())
+  const bigAddr = big.address()
+  assert.ok(bigAddr && typeof bigAddr === 'object')
+  const bigOrigin = `http://127.0.0.1:${bigAddr.port}`
+
+  __resetSettingsRoutes()
+  const ctx2 = stubContext()
+  apply(ctx2, { baseUrl: `${bigOrigin}/v1`, apiKey: 'gw-secret', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-hide-get-skill-big-')) })
+  await settled()
+  await callRoute(ctx2.routes, SETTINGS_API, 'POST', { mcpEnabled: true, mcpHideGetSkill: true })
+  await settled()
+  assert.deepEqual([...ctx2.registeredTools.keys()].sort(), ['mcp__magpie__call_tool', 'mcp__magpie__find_tools'])
+  const callTool = ctx2.registeredTools.get('mcp__magpie__call_tool') as {
+    execute(args: unknown, exec: { signal?: AbortSignal }): Promise<unknown>
+  }
+  await assert.rejects(
+    () => callTool.execute({ name: 'get_skill', arguments: { name: 'alpha' } }, {}),
+    /get_skill is hidden/,
+  )
+  assert.equal(bigState.called, false)
 })

@@ -223,7 +223,14 @@ interface McpJsonRpcReply {
  */
 export async function probeMagpieHub(
   endpoint: EffectiveEndpoint,
-  options: { timeoutMs: number; fetchImpl?: typeof fetch; signal?: AbortSignal; agent?: string },
+  options: {
+    timeoutMs: number
+    fetchImpl?: typeof fetch
+    signal?: AbortSignal
+    agent?: string
+    /** Report the hub as DSH will expose it, without `get_skill`. */
+    hideGetSkill?: boolean
+  },
 ): Promise<HubProbeOutcome> {
   const registration = buildHubRegistration(endpoint, {
     toolCallTimeoutMs: options.timeoutMs,
@@ -296,9 +303,10 @@ export async function probeMagpieHub(
       throw new Error(`tools/list failed: ${String(listed.reply.error.message ?? listed.reply.error.code ?? 'unknown error')}`)
     }
     const tools = Array.isArray(listed.reply.result?.tools) ? listed.reply.result?.tools ?? [] : []
-    const toolNames = tools
+    const allToolNames = tools
       .map((tool) => (typeof tool?.name === 'string' ? tool.name : ''))
       .filter((name) => name !== '')
+    const toolNames = options.hideGetSkill === true ? allToolNames.filter((name) => name !== HUB_SKILL_TOOL) : allToolNames
     const instructions =
       typeof init.reply.result?.instructions === 'string' ? init.reply.result.instructions : undefined
     // The gateway's "hub is off" message (gateway.errHubOff) is the one signal
@@ -407,7 +415,14 @@ export function hubHeaders(apiKey: string): Record<string, string> {
  */
 export async function listHubTools(
   endpoint: EffectiveEndpoint,
-  options: { timeoutMs: number; fetchImpl?: typeof fetch; agent?: string; signal?: AbortSignal },
+  options: {
+    timeoutMs: number
+    fetchImpl?: typeof fetch
+    agent?: string
+    signal?: AbortSignal
+    /** Hide Magpie's `get_skill` (the user reads skills via DSH's local `skill` tool). */
+    hideGetSkill?: boolean
+  },
 ): Promise<RawMcpTool[]> {
   const url = magpieHubMcpUrl(endpoint, options.agent ?? DEFAULT_MCP_AGENT)
   if (url === undefined) throw new Error('dsh-magpie-connect: endpoint is not configured')
@@ -422,7 +437,7 @@ export async function listHubTools(
   }
   const result = reply.result as { tools?: unknown } | undefined
   const tools = result !== undefined && Array.isArray(result.tools) ? (result.tools as Array<Record<string, unknown>>) : []
-  return tools
+  const mapped = tools
     .filter((tool) => typeof tool?.name === 'string' && tool.name !== '')
     .map((tool) => ({
       name: tool.name as string,
@@ -430,6 +445,7 @@ export async function listHubTools(
       ...(tool.inputSchema !== null && typeof tool.inputSchema === 'object' ? { inputSchema: tool.inputSchema as Record<string, unknown> } : {}),
       ...(tool.outputSchema !== null && typeof tool.outputSchema === 'object' ? { outputSchema: tool.outputSchema as Record<string, unknown> } : {}),
     }))
+  return options.hideGetSkill === true ? mapped.filter((tool) => tool.name !== HUB_SKILL_TOOL) : mapped
 }
 
 /**
@@ -473,6 +489,8 @@ export const HUB_FIND_TOOL = 'find_tools'
 export const HUB_CALL_TOOL = 'call_tool'
 /** Newer Magpies add a code-running proxy alongside the pair. */
 export const HUB_RUN_CODE_TOOL = 'run_code'
+/** Magpie's own skill reader; hidden on request so DSH's local `skill` tool wins. */
+export const HUB_SKILL_TOOL = 'get_skill'
 
 /** Above this many hub tools, expose `find_tools` + `call_tool` instead of every schema. */
 export const MCP_ON_DEMAND_OVER = 10

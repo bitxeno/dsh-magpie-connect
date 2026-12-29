@@ -42,6 +42,8 @@ export interface HubToolOptions {
     getEndpoint: () => EffectiveEndpoint;
     toolCallTimeoutMs: number;
     agent: string;
+    /** When true, Magpie's `get_skill` is neither exposed nor callable. */
+    hideGetSkill?: () => boolean;
 }
 /** Direct definition for one hub tool: `mcp__magpie__<server>__<tool>`. */
 export declare function directToolDefinition(tool: RawMcpTool, options: HubToolOptions): DshToolDefinition;

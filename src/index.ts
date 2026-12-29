@@ -28,6 +28,7 @@ import {
   normalizeSearchMode,
   resolveEffectiveEndpoint,
   resolveEffectiveSearchSettings,
+  sameGateway,
   type EffectiveSearchSettings,
   type MagpieSettingsView,
   type McpServerStatusView,
@@ -46,6 +47,12 @@ import {
   type RawMcpTool,
 } from './mcp.ts'
 import { MagpieToolRegistrar, type DshToolService } from './mcp-tools.ts'
+import {
+  resolveSkillDirs,
+  skillDirSource,
+  syncMagpieSkills,
+  type SkillsSyncResult,
+} from './skills-sync.ts'
 
 /**
  * dsh-magpie-connect DSH cordis plugin entry.
@@ -109,6 +116,11 @@ export const SEARCH_TEST_API = '/api/magpie-search-test'
  * `/mcp/magpie/hub` 做一次 initialize + tools/list 探测，不注册任何实例。
  */
 export const MCP_TEST_API = '/api/magpie-mcp-test'
+/**
+ * 设置页「立即同步」路由：用已保存的网关地址与 Key 拉取 Magpie 资源库技能，
+ * 按 pull.sh 的规则写入 DSH 的技能目录（只替换未改动的自拉取副本）。
+ */
+export const SKILLS_SYNC_API = '/api/magpie-skills-sync'
 
 /**
  * How long a settings save waits for the catalog re-read it triggered.
@@ -153,6 +165,8 @@ export interface SettingsBackend {
   readMcpState: () => McpBindingState
   /** Re-align the MCP tool set now (awaits the tools/list). */
   reconcileMcp: () => Promise<void>
+  /** Pull Magpie Library skills into DSH's skill directory now. */
+  syncSkills: () => Promise<SkillsSyncResult>
 }
 
 /** Magpie MCP 工具集在 DSH 中的绑定状态。 */
@@ -342,6 +356,7 @@ function settingsView(backend: SettingsBackend): MagpieSettingsView {
   const search = resolveEffectiveSearchSettings(backend.patchSearch, page)
   const binding = backend.readWebSearchState()
   const mcp = backend.readMcpState()
+  const skillsDirMode = page.skillsDirMode ?? 'dsh'
   return {
     baseUrl: endpoint.baseUrl,
     hasApiKey: endpoint.apiKey !== '',
@@ -358,9 +373,14 @@ function settingsView(backend: SettingsBackend): MagpieSettingsView {
     ...(mcp.registeredCount !== undefined ? { mcpRegisteredCount: mcp.registeredCount } : {}),
     ...(mcp.status !== undefined ? { mcpStatus: mcp.status } : {}),
     ...(mcp.status?.state === 'failed' && mcp.status.lastError !== undefined ? { mcpError: mcp.status.lastError } : {}),
+    mcpHideGetSkill: page.mcpHideGetSkill === true,
     searchMode: search.mode,
     searchModel: search.model,
     searchMaxUses: search.maxUses,
+    skillsAutoCheck: page.skillsAutoCheck === true,
+    skillsDirMode,
+    skillsDirSource: skillDirSource(),
+    skillsDirs: resolveSkillDirs({ mode: skillsDirMode }),
     searchActive: binding.active,
     searchProviderId: backend.providerId,
     searchRegistered: binding.registered,
@@ -486,7 +506,7 @@ async function handleSettingsPost(request: Request): Promise<Response> {
       await backend.setWebSearchActive(searchActive)
       if (hasPageFields) {
         try {
-          await backend.store.save(normalized, guard)
+          await backend.store.save(normalized, guard, backend.patchEndpoint)
         } catch (saveError) {
           if (willMutateProvider) {
             await backend.restoreWebSearchProvider(previousProvider).catch(() => {})
@@ -495,7 +515,7 @@ async function handleSettingsPost(request: Request): Promise<Response> {
         }
       }
     } else {
-      await backend.store.save(normalized, guard)
+      await backend.store.save(normalized, guard, backend.patchEndpoint)
     }
     const savedAccount = backend.catalog.account
     // A save can move the endpoint (or just the key), so re-read the directory
@@ -517,6 +537,7 @@ async function handleSettingsPost(request: Request): Promise<Response> {
     // bounded, because a slow gateway must not turn a good save into a timeout.
     if (
       normalized.mcpEnabled !== undefined ||
+      normalized.mcpHideGetSkill !== undefined ||
       normalized.baseUrl !== undefined ||
       normalized.apiKey !== undefined
     ) {
@@ -556,6 +577,9 @@ function probeTarget(
   // credential into the form, and a blank submit must keep working now that
   // the server no longer sends it back.
   const typed = typeof body.apiKey === 'string' ? body.apiKey.trim() : ''
+  if (!typed && effective.apiKey && !sameGateway(effective.baseUrl, origin)) {
+    throw new Error('Enter the API key for the new gateway.')
+  }
   const key = typed === '' ? effective.apiKey.trim() : typed
   if (key === '') throw new Error('dsh-magpie-connect: apiKey is required — fill it in before asking the gateway')
   return { origin, key }
@@ -567,6 +591,7 @@ function probeTarget(
  * unauthorized (many gateways hide existence behind 404 instead of 401).
  */
 function hintGatewayFailure(error: unknown): Response {
+  if (error instanceof StaleSettings) return routeFail(error)
   const message = error instanceof Error ? error.message : String(error)
   const hinted =
     /HTTP 404/.test(message) && !/网关返回 404/.test(message)
@@ -578,9 +603,12 @@ function hintGatewayFailure(error: unknown): Response {
 async function handleTestPost(request: Request): Promise<Response> {
   try {
     const backend = backendOrThrow()
+    const account = request.headers.get('x-magpie-account') ?? backend.catalog.account
     const body = (await readRouteBody(request)) as { baseUrl?: unknown; apiKey?: unknown }
+    checkAccount(backend, account)
     const { origin, key } = probeTarget(backend, body)
     const models = await fetchMagpieModels(origin, fetch, { headers: { authorization: `Bearer ${key}` } })
+    checkAccount(backend, account)
     return routeOk({ count: models.size, models: [...models.keys()].sort().slice(0, 50) })
   } catch (error) {
     return hintGatewayFailure(error)
@@ -673,6 +701,7 @@ async function handleIconGet(request: Request): Promise<Response> {
 async function handleSearchTestPost(request: Request): Promise<Response> {
   try {
     const backend = backendOrThrow()
+    const account = request.headers.get('x-magpie-account') ?? backend.catalog.account
     const body = (await readRouteBody(request)) as {
       baseUrl?: unknown
       apiKey?: unknown
@@ -681,6 +710,7 @@ async function handleSearchTestPost(request: Request): Promise<Response> {
       searchMaxUses?: unknown
       query?: unknown
     }
+    checkAccount(backend, account)
     const { origin, key } = probeTarget(backend, body)
     const current = backend.effectiveSearch()
     const mode = body.searchMode !== undefined ? normalizeSearchMode(body.searchMode) : current.mode
@@ -706,6 +736,7 @@ async function handleSearchTestPost(request: Request): Promise<Response> {
       }),
     })
     const result = await provider.search({ query, maxResults: 5 })
+    checkAccount(backend, account)
     return routeOk({
       mode,
       ...(mode === 'model' ? { model } : {}),
@@ -727,20 +758,38 @@ async function handleSearchTestPost(request: Request): Promise<Response> {
 async function handleMcpTestPost(request: Request): Promise<Response> {
   try {
     const backend = backendOrThrow()
+    const account = request.headers.get('x-magpie-account') ?? backend.catalog.account
     const body = (await readRouteBody(request)) as { baseUrl?: unknown; apiKey?: unknown }
+    checkAccount(backend, account)
     const { origin, key } = probeTarget(backend, body)
     // Probe the same address the registration would use — the agent address,
     // falling back to the all-apps address when it lists nothing — so the test
     // answers the question the user is actually asking: "will this work here?"
     const agent = resolveHubAgent(normalizeMcpAgent(backend.mcpAgent))
     const timeoutMs = Math.min(backend.searchTimeoutMs, MCP_TEST_TIMEOUT_MS)
-    let result = await probeMagpieHub({ baseUrl: origin, apiKey: key }, { timeoutMs, agent })
+    const hideGetSkill = backend.store.get().mcpHideGetSkill === true
+    let result = await probeMagpieHub({ baseUrl: origin, apiKey: key }, { timeoutMs, agent, hideGetSkill })
+    checkAccount(backend, account)
     let address: 'agent' | 'all' = 'agent'
     if (agent !== '' && result.ok && result.toolCount === 0) {
-      result = await probeMagpieHub({ baseUrl: origin, apiKey: key }, { timeoutMs, agent: '' })
+      result = await probeMagpieHub({ baseUrl: origin, apiKey: key }, { timeoutMs, agent: '', hideGetSkill })
+      checkAccount(backend, account)
       address = 'all'
     }
     return routeOk({ ...result, address })
+  } catch (error) {
+    return routeFail(error)
+  }
+}
+
+/** 设置页「立即同步」：仅使用已保存的网关地址与 Key，失败时不改动现有技能。 */
+async function handleSkillsSyncPost(): Promise<Response> {
+  try {
+    const backend = backendOrThrow()
+    const account = backend.catalog.account
+    const result = await backend.syncSkills()
+    checkAccount(backend, account)
+    return routeOk(result)
   } catch (error) {
     return routeFail(error)
   }
@@ -795,6 +844,12 @@ function routeDefinitions(): RouteDefinition[] {
       methods: ['POST'],
       requestBody: 'buffered',
       fetch: (request: Request) => handleMcpTestPost(request),
+    },
+    {
+      path: SKILLS_SYNC_API,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: () => handleSkillsSyncPost(),
     },
   ]
 }
@@ -930,6 +985,8 @@ function installMcpTools(
   options: {
     resolveEndpoint: () => { baseUrl: string; apiKey: string }
     enabled: () => boolean
+    /** Hide Magpie's get_skill tool (use DSH's local skill tool). */
+    hideGetSkill: () => boolean
     toolCallTimeoutMs: number
     listTimeoutMs: number
     /** Hub agent segment ('' = all-apps address). */
@@ -958,6 +1015,7 @@ function installMcpTools(
         getEndpoint: () => options.resolveEndpoint(),
         toolCallTimeoutMs: options.toolCallTimeoutMs,
         agent: options.agent,
+        hideGetSkill: () => options.hideGetSkill(),
       })
 
       /** 上一次应用的「目标 + 启用状态」指纹，未变则不重刷。 */
@@ -969,6 +1027,7 @@ function installMcpTools(
       let cleanedUp = false
 
       const clear = (): void => {
+        generation += 1
         registrar.unregister()
         currentFingerprint = undefined
         options.onStateChange({ mode: 'direct', hubToolCount: 0, registeredCount: 0 })
@@ -979,7 +1038,9 @@ function installMcpTools(
         const enabled = options.enabled()
         const endpoint = options.resolveEndpoint()
         const registration = enabled ? buildHubRegistration(endpoint, { toolCallTimeoutMs: options.toolCallTimeoutMs, agent: options.agent }) : null
-        const fingerprint = hubFingerprint(registration)
+        const baseFingerprint = hubFingerprint(registration)
+        const hideGetSkill = options.hideGetSkill()
+        const fingerprint = baseFingerprint === undefined ? undefined : `${baseFingerprint}\u0000hideGetSkill=${hideGetSkill ? '1' : '0'}`
         // 未启用 / 未配置：注销全部工具，绝不对网关发起连接。
         if (fingerprint === undefined) {
           clear()
@@ -1005,15 +1066,16 @@ function installMcpTools(
             let usedAllApps = false
             if (primaryAgent !== '') {
               try {
-                hubTools = await listHubTools(endpoint, { timeoutMs: options.listTimeoutMs, agent: primaryAgent })
+                hubTools = await listHubTools(endpoint, { timeoutMs: options.listTimeoutMs, agent: primaryAgent, hideGetSkill })
               } catch (error) {
                 // An agent address that fails outright is worth one fallback
                 // attempt before giving up on the whole connection.
                 hubTools = []
               }
             }
+            if (cleanedUp || myGeneration !== generation) return
             if (primaryAgent === '' || hubTools.length === 0) {
-              hubTools = await listHubTools(endpoint, { timeoutMs: options.listTimeoutMs, agent: '' })
+              hubTools = await listHubTools(endpoint, { timeoutMs: options.listTimeoutMs, agent: '', hideGetSkill })
               usedAllApps = primaryAgent !== ''
               if (usedAllApps) {
                 logger.info(
@@ -1264,7 +1326,17 @@ export function apply(
     // `dataDir` belongs to the user and is left as they set it.
     privateDir: config.dataDir === undefined,
   })
-  const patchEndpoint = { baseUrl: cfg.baseUrl, apiKey: cfg.apiKey }
+  // Page settings and probes already use these canonical forms. Normalize the
+  // config fallback once, before the catalog or any adapter sees the endpoint.
+  // Keep an invalid config offline so the settings page can still repair it.
+  const patchEndpoint = { baseUrl: '', apiKey: typeof cfg.apiKey === 'string' ? cfg.apiKey.trim() : '' }
+  if (typeof cfg.baseUrl === 'string' && cfg.baseUrl.trim()) {
+    try {
+      patchEndpoint.baseUrl = normalizeBaseUrl(cfg.baseUrl)
+    } catch {
+      logger.warn('dsh-magpie-connect: invalid configured base URL; set an HTTP(S) URL in settings')
+    }
+  }
   const patchSearch: EffectiveSearchSettings = {
     mode: cfg.searchMode,
     model: cfg.searchModel,
@@ -1272,6 +1344,38 @@ export function apply(
   }
   const effective = () => resolveEffectiveEndpoint(patchEndpoint, store.get())
   const effectiveSearch = () => resolveEffectiveSearchSettings(patchSearch, store.get())
+
+  /**
+   * One skills sync at a time: a startup check and a button click share the
+   * same in-flight promise instead of racing over the same folders. Always
+   * reads the newest saved endpoint, so a key/URL saved on the page is used
+   * without a restart.
+   */
+  let skillsSyncInFlight: { account: string; mode: string; run: Promise<SkillsSyncResult> } | undefined
+  const syncSkills = (): Promise<SkillsSyncResult> => {
+    const account = catalog.account
+    const dirMode = store.get().skillsDirMode ?? 'dsh'
+    if (skillsSyncInFlight) {
+      if (skillsSyncInFlight.account === account && skillsSyncInFlight.mode === dirMode) return skillsSyncInFlight.run
+      return Promise.reject(new StaleSettings())
+    }
+    const endpoint = effective()
+    if (!isConfigured(endpoint)) {
+      return Promise.reject(new Error('dsh-magpie-connect: configure API URL and apiKey before syncing skills'))
+    }
+    const run = syncMagpieSkills({
+      baseUrl: endpoint.baseUrl,
+      apiKey: endpoint.apiKey,
+      dirMode,
+    }).then(result => {
+      if (catalog.account !== account || (store.get().skillsDirMode ?? 'dsh') !== dirMode) throw new StaleSettings()
+      return result
+    }).finally(() => {
+      if (skillsSyncInFlight?.run === run) skillsSyncInFlight = undefined
+    })
+    skillsSyncInFlight = { account, mode: dirMode, run }
+    return run
+  }
 
   let searchRegistered = false
   let dshSettings: DshSettingsService | undefined
@@ -1384,8 +1488,8 @@ export function apply(
     }
   }
   const catalog = new ModelCatalog({
-    baseUrl: effective().baseUrl,
-    apiKey: effective().apiKey,
+    baseUrl: isConfigured(patchEndpoint) ? patchEndpoint.baseUrl : '',
+    apiKey: isConfigured(patchEndpoint) ? patchEndpoint.apiKey : '',
     refreshSeconds: cfg.refreshSeconds,
     cachePath: defaultCachePath(dataDir),
     onRefresh: (status, lastError) => {
@@ -1410,7 +1514,7 @@ export function apply(
     // catalog API root, which empties the picker and calls fail fast.
     // The value is the versioned root (`…/v1`), passed through untouched.
     const configured = isConfigured(endpoint)
-    catalog.setEndpoint(configured ? endpoint.baseUrl.replace(/\/+$/, '') : '', configured ? endpoint.apiKey : '')
+    catalog.setEndpoint(configured ? endpoint.baseUrl : '', configured ? endpoint.apiKey : '')
     catalog.setEnabled(page.enabledModels ?? null)
     // 连接目标或「是否启用 MCP」变化时让工具集对齐：勾选并保存后才真正启动，
     // 取消勾选或改地址/Key 时即时重刷或注销。未接线时为无害空操作。
@@ -1419,8 +1523,8 @@ export function apply(
   const adapter = new MagpieAdapter(catalog, {
     providerId: cfg.providerId,
     displayName: cfg.displayName,
-    magpieBaseUrl: cfg.baseUrl,
-    apiKey: cfg.apiKey,
+    magpieBaseUrl: patchEndpoint.baseUrl,
+    apiKey: patchEndpoint.apiKey,
     maxRetries: cfg.maxRetries,
     timeoutMs: cfg.timeoutMs,
     firstEventTimeoutMs: cfg.firstEventTimeoutMs,
@@ -1428,7 +1532,7 @@ export function apply(
     runtime: {
       baseUrl: () => {
         const endpoint = effective()
-        return isConfigured(endpoint) ? endpoint.baseUrl.replace(/\/+$/, '') : ''
+        return isConfigured(endpoint) ? endpoint.baseUrl : ''
       },
       apiKey: () => effective().apiKey,
     },
@@ -1455,6 +1559,19 @@ export function apply(
     initialization ??= store.initialize().then(() => {
       const active = () => currentBackend?.store === store
       if (!active()) return
+      // The opt-in skills check runs beside the catalog warm-up.
+      if (store.get().skillsAutoCheck === true && isConfigured(effective())) {
+        void syncSkills().then(
+          (result) => {
+            logger.info(
+              `dsh-magpie-connect: startup skills sync: ${result.pulled.length} pulled, ${result.removed.length} removed, ${result.kept.length} kept`,
+            )
+          },
+          (error: unknown) => {
+            logger.warn(`dsh-magpie-connect: startup skills sync failed: ${error instanceof Error ? error.message : String(error)}`)
+          },
+        )
+      }
       void catalog.start().then(async () => {
         if (catalog.snapshot().total > 0) await store.finishMigration(catalog.directory(), active)
       }).catch(err => logger.error(`dsh-magpie-connect: catalog start failed: ${String(err)}`))
@@ -1517,6 +1634,7 @@ export function apply(
     restoreWebSearchProvider,
     readMcpState,
     reconcileMcp: () => reconcileMcp(),
+    syncSkills,
   }
   void ensureReady().catch(err => logger.error(`dsh-magpie-connect: startup failed: ${String(err)}`))
 
@@ -1533,6 +1651,11 @@ export function apply(
       const backend = currentBackend
       const page = backend && backend.providerId === cfg.providerId ? backend.store.get() : store.get()
       return page.mcpEnabled === true
+    },
+    hideGetSkill: () => {
+      const backend = currentBackend
+      const page = backend && backend.providerId === cfg.providerId ? backend.store.get() : store.get()
+      return page.mcpHideGetSkill === true
     },
     toolCallTimeoutMs: cfg.mcpToolCallTimeoutMs,
     listTimeoutMs: MCP_TEST_TIMEOUT_MS,
