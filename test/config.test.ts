@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { join, resolve } from 'node:path'
 import { resolveConfig, defaults } from '../src/config.ts'
 
 test('resolveConfig fills defaults and keeps overrides', () => {
@@ -68,10 +69,11 @@ test('dataDir honours DSH_HOME and legacyDataDir stays homedir-based', async () 
   const { legacyDataDir, resolveDshHome } = await import('../src/homeDir.ts')
   const saved = process.env.DSH_HOME
   try {
-    process.env.DSH_HOME = '/tmp/dsh-home-test'
+    const home = resolve('/tmp/dsh-home-test')
+    process.env.DSH_HOME = home
     // Config reads $DSH_HOME at resolve time.
-    assert.equal(freshResolve().dataDir, '/tmp/dsh-home-test/storages/magpie-connect')
-    assert.equal(resolveDshHome(), '/tmp/dsh-home-test')
+    assert.equal(freshResolve().dataDir, join(home, 'storages', 'magpie-connect'))
+    assert.equal(resolveDshHome(), home)
     // A blank override must be treated as unset, never resolving to cwd.
     process.env.DSH_HOME = '   '
     assert.match(freshResolve().dataDir, /[\\/]storages[\\/]magpie-connect$/)
