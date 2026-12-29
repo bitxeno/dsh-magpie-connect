@@ -30,6 +30,38 @@ export function dshHomePath(...segments: string[]): string {
   return join(resolveDshHome(), ...segments)
 }
 
+/** Expand a leading `~` against the current user's home directory. */
+function expandHome(value: string): string {
+  if (value === '~') return homedir()
+  if (value.startsWith('~/') || value.startsWith('~\\')) return join(homedir(), value.slice(2))
+  return value
+}
+
+/**
+ * Resolve the shared agents root: explicit override > `$DSH_AGENTS_HOME` >
+ * `~/.agents`. Mirrors DSH's `resolveAgentsHome`, including tilde expansion.
+ *
+ * The default is `join(homedir(), '.agents')`, so the same code yields
+ * `/Users/<name>/.agents`, `/home/<name>/.agents` and
+ * `C:\Users\<name>\.agents` on macOS, Linux and Windows respectively.
+ * DSH's local skill provider reads `<agentsHome>/skills`.
+ */
+export function resolveAgentsHome(configured?: string, env: NodeJS.ProcessEnv = process.env): string {
+  if (typeof configured === 'string' && configured.trim() !== '') {
+    return resolve(expandHome(configured.trim()))
+  }
+  const fromEnv = env.DSH_AGENTS_HOME
+  if (typeof fromEnv === 'string' && fromEnv.trim() !== '') {
+    return resolve(expandHome(fromEnv.trim()))
+  }
+  return join(homedir(), '.agents')
+}
+
+/** Join path segments onto the resolved shared agents root. */
+export function agentsHomePath(...segments: string[]): string {
+  return join(resolveAgentsHome(), ...segments)
+}
+
 /**
  * State directory used by dsh-magpie-connect 0.4.x and earlier.
  *

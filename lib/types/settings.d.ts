@@ -14,6 +14,13 @@
  */
 /** Magpie 网页搜索模式：`'mcp'` 走网关原生 MCP 搜索，`'model'` 通过 Messages API 指定模型搜索。 */
 export type MagpieSearchMode = 'mcp' | 'model';
+/**
+ * Where synced skills are written. Kept symbolic in settings (never an absolute
+ * path) so the same document works across machines and platforms. Add future
+ * modes here and in `src/skills-sync.ts`'s resolver table.
+ */
+export declare const SKILLS_DIR_MODES: readonly ["dsh", "agents"];
+export type SkillsDirMode = (typeof SKILLS_DIR_MODES)[number];
 export interface MagpiePageSettings {
     baseUrl?: string;
     apiKey?: string;
@@ -37,12 +44,29 @@ export interface MagpiePageSettings {
      * ticks the box and saves. Only meaningful together with a saved endpoint.
      */
     mcpEnabled?: boolean;
+    /**
+     * Whether to hide Magpie's `get_skill` MCP tool so the model reads skills
+     * through DSH's native local `skill` tool. Absent reads as `false`.
+     */
+    mcpHideGetSkill?: boolean;
     /** 网页搜索模式（缺省回退到 patch 配置或默认 `'mcp'`）。 */
     searchMode?: MagpieSearchMode;
     /** `'model'` 搜索模式下选定的 Magpie 模型 ID。 */
     searchModel?: string;
     /** `'model'` 搜索模式下单次请求最大搜索次数（正整数）。 */
     searchMaxUses?: number;
+    /**
+     * Whether to check Magpie's Library for skill updates when DSH starts.
+     * Absent reads as `false`: the startup sync is opt-in, so a user who never
+     * asked for it is never surprised by files appearing in their skills folder.
+     */
+    skillsAutoCheck?: boolean;
+    /**
+     * Skill directory mode: `'dsh'` writes `$DSH_HOME/skills`, `'agents'` writes
+     * the shared global skill folder (`$DSH_AGENTS_HOME/skills` or
+     * `~/.agents/skills`). Absent reads as `'dsh'`.
+     */
+    skillsDirMode?: SkillsDirMode;
     /**
      * Set once the `hiddenModels` (blacklist) document has been converted to
      * `enabledModels`. Its presence stops the migration from running twice — a
@@ -106,12 +130,22 @@ export interface MagpieSettingsView {
     mcpStatus?: McpServerStatusView;
     /** 启用但工具清单拉取失败时的错误文本（供设置页显示）。 */
     mcpError?: string;
+    /** 是否隐藏 Magpie MCP Hub 的 get_skill 工具（改用 DSH 本地 skill 工具）。 */
+    mcpHideGetSkill: boolean;
     /** 当前生效的网页搜索模式。 */
     searchMode: MagpieSearchMode;
     /** 当前生效的搜索模型 ID（`model` 模式下使用）。 */
     searchModel: string;
     /** 当前生效的单次最大搜索次数。 */
     searchMaxUses: number;
+    /** 是否在启动 DSH 时检查并同步 Magpie 资源库的技能更新（默认关闭）。 */
+    skillsAutoCheck: boolean;
+    /** 技能同步实际写入的目录（按保存目录模式解析；`MAGPIE_SKILLS_DIRS` 优先）。 */
+    skillsDirs: string[];
+    /** 已保存的目录模式（`'dsh'` 或 `'agents'`）。 */
+    skillsDirMode: SkillsDirMode;
+    /** 目录来源：环境变量 `MAGPIE_SKILLS_DIRS` 覆盖，或按设置解析。 */
+    skillsDirSource: 'env' | 'setting';
     /** DSH 的 `web.searchProvider` 当前是否已切换为本插件。 */
     searchActive: boolean;
     /** 本插件注册到 DSH `ctx.web` 的 provider id。 */
@@ -141,6 +175,8 @@ export declare function normalizeEnabledModels(raw: unknown): string[];
 export declare function normalizeSearchMode(raw: unknown): MagpieSearchMode;
 /** 规范化单次搜索最大工具调用次数（正整数，限制在 1..20）。 */
 export declare function normalizeSearchMaxUses(raw: unknown): number;
+/** 规范化技能保存目录模式，仅接受当前支持的模式。 */
+export declare function normalizeSkillsDirMode(raw: unknown): SkillsDirMode;
 /** Validate + normalize a page payload (full or partial). Unknown keys are dropped. */
 export declare function normalizePageSettings(raw: unknown): MagpiePageSettings;
 /**

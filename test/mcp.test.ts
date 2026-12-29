@@ -7,6 +7,7 @@ import {
   DEFAULT_MCP_AGENT,
   buildHubRegistration,
   hubFingerprint,
+  listHubTools,
   magpieHubMcpUrl,
   normalizeMcpAgent,
   resolveHubAgent,
@@ -161,6 +162,20 @@ test('probeMagpieHub lists tools from the hub over initialize + tools/list', asy
   assert.equal(outcome.hubOff, undefined)
 })
 
+test('hideGetSkill removes get_skill from tools/list and probe results', async () => {
+  const endpoint = { baseUrl: 'http://127.0.0.1:3425/v1', apiKey: 'k' }
+  const fetchImpl = fakeHubFetch({ tools: ['get_skill', 'github__create_issue', 'web_search'] })
+  const all = await listHubTools(endpoint, { timeoutMs: 5000, fetchImpl })
+  assert.deepEqual(all.map((tool) => tool.name), ['get_skill', 'github__create_issue', 'web_search'])
+  const hidden = await listHubTools(endpoint, { timeoutMs: 5000, fetchImpl, hideGetSkill: true })
+  assert.deepEqual(hidden.map((tool) => tool.name), ['github__create_issue', 'web_search'])
+
+  const outcome = await probeMagpieHub(endpoint, { timeoutMs: 5000, fetchImpl, hideGetSkill: true })
+  assert.equal(outcome.ok, true)
+  assert.equal(outcome.toolCount, 2)
+  assert.deepEqual(outcome.toolNames, ['github__create_issue', 'web_search'])
+})
+
 test('probeMagpieHub reports the hub as off when the gateway says so', async () => {
   const outcome = await probeMagpieHub(
     { baseUrl: 'http://127.0.0.1:3425/v1', apiKey: 'k' },
@@ -197,4 +212,3 @@ test('probeMagpieHub refuses an unconfigured endpoint without dialling', async (
   assert.equal(outcome.ok, false)
   assert.equal(called, false)
 })
-

@@ -22,6 +22,7 @@ import {
   HUB_CALL_TOOL,
   HUB_FIND_TOOL,
   HUB_RUN_CODE_TOOL,
+  HUB_SKILL_TOOL,
   MCP_ON_DEMAND_OVER,
   callHubTool,
   type RawMcpTool,
@@ -99,6 +100,16 @@ export interface HubToolOptions {
   getEndpoint: () => EffectiveEndpoint
   toolCallTimeoutMs: number
   agent: string
+  /** When true, Magpie's `get_skill` is neither exposed nor callable. */
+  hideGetSkill?: () => boolean
+}
+
+/** Whether a hub call targets `get_skill` directly or through `call_tool`. */
+function isGetSkillCall(hubName: string, args: unknown): boolean {
+  if (hubName === HUB_SKILL_TOOL) return true
+  if (hubName !== HUB_CALL_TOOL || args === null || typeof args !== 'object') return false
+  const target = (args as { name?: unknown }).name
+  return typeof target === 'string' && target.trim() === HUB_SKILL_TOOL
 }
 
 /** Wrap one hub tool call into a DSH result, throwing on an MCP error result. */
@@ -108,6 +119,9 @@ async function runHubTool(
   args: unknown,
   exec: { signal?: AbortSignal },
 ): Promise<unknown> {
+  if (options.hideGetSkill?.() === true && isGetSkillCall(hubName, args)) {
+    throw new Error("dsh-magpie-connect: get_skill is hidden; use DSH's local skill tool instead")
+  }
   const result = await callHubTool(options.getEndpoint(), hubName, args, {
     timeoutMs: options.toolCallTimeoutMs,
     agent: options.agent,
@@ -336,16 +350,19 @@ export class MagpieToolRegistrar {
   apply(tools: RawMcpTool[]): void {
     if (this.#disposed) return
     this.unregister()
-    this.#toolCount = tools.length
-    this.#mode = toolModeFor(tools)
+    // Filter here as well as in listHubTools: a caller may hand over an
+    // unfiltered list, and get_skill must never be registered while hidden.
+    const visible = this.#options.hideGetSkill?.() === true ? tools.filter((tool) => tool.name !== HUB_SKILL_TOOL) : tools
+    this.#toolCount = visible.length
+    this.#mode = toolModeFor(visible)
     const definitions =
       this.#mode === 'passthrough'
         ? // Magpie already answered with its own find_tools/call_tool: keep its
           // definitions verbatim, catalog included.
-          tools.map((tool) => directToolDefinition(tool, this.#options))
+          visible.map((tool) => directToolDefinition(tool, this.#options))
         : this.#mode === 'on-demand'
-          ? [findToolsDefinition(this.#options, tools), callToolDefinition(this.#options)]
-          : tools.map((tool) => directToolDefinition(tool, this.#options))
+          ? [findToolsDefinition(this.#options, visible), callToolDefinition(this.#options)]
+          : visible.map((tool) => directToolDefinition(tool, this.#options))
     for (const definition of definitions) {
       try {
         this.#disposers.push(this.#tools.register(definition))

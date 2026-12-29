@@ -1,6 +1,7 @@
 import { ModelCatalog } from './adapter/catalog.ts';
 import { type DshMagpieConnectConfig } from './config.ts';
 import { SettingsStore, type EffectiveSearchSettings, type McpServerStatusView } from './settings.ts';
+import { type SkillsSyncResult } from './skills-sync.ts';
 /**
  * dsh-magpie-connect DSH cordis plugin entry.
  *
@@ -64,6 +65,11 @@ export declare const SEARCH_TEST_API = "/api/magpie-search-test";
  * `/mcp/magpie/hub` 做一次 initialize + tools/list 探测，不注册任何实例。
  */
 export declare const MCP_TEST_API = "/api/magpie-mcp-test";
+/**
+ * 设置页「立即同步」路由：用已保存的网关地址与 Key 拉取 Magpie 资源库技能，
+ * 按 pull.sh 的规则写入 DSH 的技能目录（只替换未改动的自拉取副本）。
+ */
+export declare const SKILLS_SYNC_API = "/api/magpie-skills-sync";
 /** DSH `web` 服务与本插件搜索提供方的绑定状态。 */
 export interface WebSearchBindingState {
     registered: boolean;
@@ -96,6 +102,8 @@ export interface SettingsBackend {
     readMcpState: () => McpBindingState;
     /** Re-align the MCP tool set now (awaits the tools/list). */
     reconcileMcp: () => Promise<void>;
+    /** Pull Magpie Library skills into DSH's skill directory now. */
+    syncSkills: () => Promise<SkillsSyncResult>;
 }
 /** Magpie MCP 工具集在 DSH 中的绑定状态。 */
 export interface McpBindingState {

@@ -90,6 +90,64 @@ test('re-applying swaps the whole set (no stale tools left behind)', () => {
   assert.ok(tools.registered.has(`${MCP_TOOL_PREFIX}find_tools`))
 })
 
+test('hideGetSkill drops get_skill from direct and passthrough sets', () => {
+  const hideOptions = { ...hubOptions, hideGetSkill: () => true }
+  const tools = fakeTools()
+  const registrar = new MagpieToolRegistrar(tools, hideOptions)
+  registrar.apply([{ name: 'get_skill' }, { name: 'a__one' }, { name: 'b__two' }])
+  assert.deepEqual([...tools.registered.keys()].sort(), [`${MCP_TOOL_PREFIX}a__one`, `${MCP_TOOL_PREFIX}b__two`])
+  assert.deepEqual(registrar.state(), { mode: 'direct', hubToolCount: 2, registeredCount: 2 })
+
+  // Filtering get_skill out of Magpie's own on-demand set leaves a valid pair.
+  const proxyTools = fakeTools()
+  const proxyRegistrar = new MagpieToolRegistrar(proxyTools, hideOptions)
+  proxyRegistrar.apply([{ name: 'find_tools' }, { name: 'call_tool' }, { name: 'get_skill' }])
+  assert.deepEqual([...proxyTools.registered.keys()].sort(), [
+    `${MCP_TOOL_PREFIX}call_tool`,
+    `${MCP_TOOL_PREFIX}find_tools`,
+  ])
+  assert.equal(proxyRegistrar.state().mode, 'passthrough')
+})
+
+test('hideGetSkill blocks direct get_skill and call_tool bypasses without touching the hub', async () => {
+  let fetched = false
+  const original = globalThis.fetch
+  globalThis.fetch = (async () => {
+    fetched = true
+    throw new Error('fetch should not run for a hidden tool')
+  }) as unknown as typeof fetch
+  try {
+    const hideOptions = { ...hubOptions, hideGetSkill: () => true }
+    const direct = directToolDefinition({ name: 'get_skill' }, hideOptions)
+    await assert.rejects(() => direct.execute({ name: 'alpha' }, {}), /get_skill is hidden/)
+    const call = callToolDefinition(hideOptions)
+    await assert.rejects(
+      () => call.execute({ name: 'get_skill', arguments: { name: 'alpha' } }, {}),
+      /get_skill is hidden/,
+    )
+    // Whitespace around the proxied name is still the same hub tool.
+    await assert.rejects(
+      () => call.execute({ name: ' get_skill ', arguments: {} }, {}),
+      /get_skill is hidden/,
+    )
+    assert.equal(fetched, false)
+
+    // With the option off, call_tool forwards get_skill normally.
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'skill body' }] } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })) as unknown as typeof fetch
+    const allowed = (await callToolDefinition(hubOptions).execute(
+      { name: 'get_skill', arguments: { name: 'alpha' } },
+      {},
+    )) as { content: Array<{ text: string }> }
+    assert.equal(allowed.content[0]?.text, 'skill body')
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
 test('find/call definitions carry the proxy schemas; direct carries the hub schema', () => {
   const find = findToolsDefinition(hubOptions)
   assert.equal(find.name, `${MCP_TOOL_PREFIX}find_tools`)
