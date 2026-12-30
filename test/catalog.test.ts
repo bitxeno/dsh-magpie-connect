@@ -309,6 +309,68 @@ test('an older refresh cannot undo discovery or cross an A to B to A switch', as
   assert.equal(catalog.getEntry('new'), undefined)
 })
 
+test('a refresh started during discovery cannot overwrite the adopted rows or error state', async () => {
+  for (const fails of [false, true]) {
+    let release!: () => void
+    let calls = 0
+    const catalog = new ModelCatalog({ baseUrl: 'https://example.invalid/v1', fetchImpl: async () => {
+      if (++calls === 1) {
+        await new Promise<void>(resolve => { release = resolve })
+        if (fails) throw Error('late refresh')
+        return Response.json({ data: [{ id: 'stale' }] })
+      }
+      return Response.json({ data: [{ id: 'next' }] })
+    } })
+    const ticket = catalog.beginRead()
+    const delayed = catalog.refreshOnce()
+    const adopted = catalog.adoptDirectory(decodeMagpieModels({ data: [{ id: 'manual' }] }), ticket)
+    const revision = catalog.revision
+    release()
+    await delayed
+    assert.equal(adopted, true)
+    assert.equal(catalog.revision, revision)
+    assert.deepEqual(catalog.directory(), ['manual'])
+    assert.equal(catalog.lastError, '')
+    await catalog.refreshOnce()
+    assert.deepEqual(catalog.directory(), ['next'])
+  }
+})
+
+test('a failed refresh cannot cancel discovery, but a newer discovery or disposal can', async () => {
+  const catalog = new ModelCatalog({ baseUrl: 'https://example.invalid/v1', fetchImpl: fakeFetch({ '*': Error('offline') }) })
+  const fresh = decodeMagpieModels({ data: [{ id: 'fresh' }] })
+  const old = catalog.beginRead()
+  const current = catalog.beginRead()
+  await catalog.refreshOnce()
+  assert.match(catalog.lastError, /offline/)
+  assert.equal(catalog.adoptDirectory(fresh, old), false)
+  assert.equal(catalog.adoptDirectory(fresh, current), true)
+  assert.equal(catalog.adoptDirectory(fresh, current), false, 'an adopted ticket is single-use')
+  assert.equal(catalog.lastError, '')
+  const pending = catalog.beginRead()
+  catalog.stop()
+  assert.equal(catalog.adoptDirectory(fresh, pending), false)
+})
+
+test('stopping during a refresh prevents late status writes and invalidations', async () => {
+  const events: string[] = []
+  let release!: () => void
+  const catalog = new ModelCatalog({
+    baseUrl: 'https://example.invalid/v1',
+    fetchImpl: async () => {
+      await new Promise<void>(resolve => { release = resolve })
+      return Response.json(gatewayBody)
+    },
+    onRefresh: () => events.push('status'),
+    onInvalidate: () => events.push('invalidate'),
+  })
+  const pending = catalog.refreshOnce()
+  catalog.stop()
+  release()
+  await pending
+  assert.deepEqual(events, [])
+})
+
 test('ModelCatalog exposes the live list with per-model metadata', async () => {
   const catalog = new ModelCatalog({ fetchImpl: fakeFetch({ 'http://127.0.0.1:3425/v1/models': gatewayBody }), baseUrl: 'http://127.0.0.1:3425/v1' })
   try {

@@ -135,7 +135,7 @@ export declare class ModelCatalog {
     get revision(): string;
     /** Opaque endpoint generation, independent of both the key and row changes. */
     get account(): string;
-    /** Discovery and periodic refresh share one ordering even for A → B → A. */
+    /** A manual read supersedes older reads. A timer tick must not cancel it. */
     beginRead(): number;
     /**
      * Adopt a directory the settings page just read from the gateway.

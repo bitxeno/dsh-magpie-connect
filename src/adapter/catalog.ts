@@ -298,7 +298,8 @@ export class ModelCatalog {
   #baseUrl: string
   #apiKey: string
   #endpointGeneration = 0
-  #operation = 0
+  #discovery = 0
+  #refresh = 0
   #account = randomBytes(16).toString('hex')
   // A random validator for the settings page. Never expose or hash credentials.
   #revision = randomBytes(16).toString('hex')
@@ -351,7 +352,7 @@ export class ModelCatalog {
 
   stop(): void {
     this.#stopped = true
-    this.#operation += 1
+    this.#refresh += 1
     if (this.#timer) {
       clearInterval(this.#timer)
       this.#timer = null
@@ -360,6 +361,7 @@ export class ModelCatalog {
 
   async refreshOnce(): Promise<void> {
     await this.refreshModels()
+    if (this.#stopped) return
     if (this.#onRefresh) {
       try {
         this.#onRefresh(this.snapshot(), this.#lastError)
@@ -425,9 +427,10 @@ export class ModelCatalog {
     return this.#account
   }
 
-  /** Discovery and periodic refresh share one ordering even for A → B → A. */
+  /** A manual read supersedes older reads. A timer tick must not cancel it. */
   beginRead(): number {
-    return ++this.#operation
+    this.#refresh += 1
+    return ++this.#discovery
   }
 
   /**
@@ -457,7 +460,10 @@ export class ModelCatalog {
    * @returns whether the directory was adopted.
    */
   adoptDirectory(entries: Map<string, MagpieModelEntry>, ticket = this.beginRead()): boolean {
-    if (entries.size === 0 || ticket !== this.#operation || this.#stopped) return false
+    if (entries.size === 0 || ticket !== this.#discovery || this.#stopped) return false
+    // Consume this ticket and discard any refresh still in flight at adoption.
+    this.#discovery += 1
+    this.#refresh += 1
     this.#revision = randomBytes(16).toString('hex')
     this.#entries = new Map(entries)
     this.#updatedAt = this.#now()
@@ -468,26 +474,27 @@ export class ModelCatalog {
   }
 
   async refreshModels(): Promise<void> {
+    if (this.#stopped) return
     if (!this.configured) {
       this.#lastError = 'magpie gateway API URL or key is not configured — set both on the Magpie settings page'
       return
     }
-    const ticket = this.beginRead()
+    const ticket = ++this.#refresh
     try {
       const entries = await fetchMagpieModels(this.#baseUrl, this.#fetch, { headers: this.#authHeaders() })
-      if (ticket !== this.#operation) return
+      if (ticket !== this.#refresh) return
       this.#revision = randomBytes(16).toString('hex')
       this.#entries = entries
       this.#updatedAt = this.#now()
       this.#lastError = ''
       if (this.#cachePath && !this.#apiKey) await saveModelsCache(this.#cachePath, entries, this.#now()).catch(() => {})
     } catch (err) {
-      if (ticket !== this.#operation) return
+      if (ticket !== this.#refresh) return
       // The legacy disk snapshot has no account identity. Keep it untouched
       // and never restore it for a keyed endpoint, including after a restart.
       if (!this.#apiKey && this.#endpointGeneration === 0 && this.#cachePath && this.#entries.size === 0) {
         const cached = await loadModelsCache(this.#cachePath).catch(() => null)
-        if (ticket !== this.#operation || this.#entries.size > 0) return
+        if (ticket !== this.#refresh || this.#entries.size > 0) return
         if (cached && cached.size > 0) {
           this.#revision = randomBytes(16).toString('hex')
           this.#entries = cached
@@ -565,7 +572,8 @@ export class ModelCatalog {
     const key = apiKey
     if (root === this.#baseUrl && key === this.#apiKey) return
     this.#endpointGeneration += 1
-    this.#operation += 1
+    this.#discovery += 1
+    this.#refresh += 1
     this.#account = randomBytes(16).toString('hex')
     this.#revision = randomBytes(16).toString('hex')
     this.#baseUrl = root

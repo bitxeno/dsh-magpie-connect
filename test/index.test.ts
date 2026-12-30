@@ -468,6 +468,48 @@ test('guarded discovery and background refresh share the canonical plugin-config
   assert.equal(calls.length, before, 'different credentials must not be probed')
 })
 
+test('a timer tick during guarded discovery does not report an account change', { timeout: 5000 }, async t => {
+  const timer = new Promise<() => void>(resolve => {
+    t.mock.method(globalThis, 'setInterval', (tick: () => void) => {
+      resolve(tick)
+      return { unref() {} }
+    })
+  })
+  let started!: () => void
+  const waiting = new Promise<void>(resolve => { started = resolve })
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    const call = ++calls
+    if (call === 2) {
+      started()
+      await gate
+    }
+    return Response.json({ data: [{ id: call === 2 ? 'manual' : 'background' }] })
+  })
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  apply(ctx, { baseUrl: 'https://example.invalid/v1', apiKey: crypto.randomUUID(), dataDir: mkdtempSync(join(tmpdir(), 'magpie-tick-')) })
+  t.after(() => { release(); for (const dispose of ctx.disposers) dispose() })
+  const tick = await timer // The initial refresh has finished.
+  const read = ctx.routes.find(r => r.path === SETTINGS_API)!
+  const snapshot = await read.fetch(new Request('http://internal' + SETTINGS_API, { headers: { 'x-magpie-models-revision': 'none' } }))
+  const { value: { account } } = await snapshot.json() as { value: { account: string } }
+  const pending = ctx.routes.find(r => r.path === DISCOVER_API)!.fetch(new Request('http://internal' + DISCOVER_API, {
+    method: 'POST', headers: { 'x-magpie-account': account }, body: '{}',
+  }))
+  await waiting
+  tick()
+  assert.equal(calls, 3, 'warm-up, manual discovery and the timer all reached the gateway')
+  release()
+  const response = await pending
+  assert.equal(response.status, 200)
+  assert.equal((await response.json() as { value: { account: string } }).value.account, account)
+  const rows = await callRoute(ctx.routes, MODELS_API, 'GET')
+  assert.deepEqual((rows.payload as { value: { models: { id: string }[] } }).value.models.map(m => m.id), ['manual'])
+})
+
 test('a stale form or a changed origin cannot borrow saved credentials', async t => {
   const a = 'https://old.example/v1', b = 'https://new.example/v1'
   const seen: string[] = []
