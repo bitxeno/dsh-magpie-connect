@@ -341,6 +341,235 @@ test('apply registers the adapter and serves settings/models/test routes', async
   assert.equal((probed.payload as { value: { count: number } }).value.count, 2)
 })
 
+test('the opt-in page read revalidates rows and detects a key switch at the same URL', async (t) => {
+  const { server, origin } = await withServer(gatewayBody)
+  t.after(() => server.close())
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  const initialKey = crypto.randomUUID()
+  const updatedKey = crypto.randomUUID()
+  const webKey = crypto.randomUUID()
+  apply(ctx, { baseUrl: origin, apiKey: initialKey, dataDir: mkdtempSync(join(tmpdir(), 'magpie-page-')) })
+  await settled()
+  const get = async (revision: string) => {
+    const route = ctx.routes.find(entry => entry.path === SETTINGS_API)!
+    const response = await route.fetch(new Request(`http://internal${SETTINGS_API}`, {
+      headers: { 'x-magpie-models-revision': revision },
+    }))
+    assert.equal(response.headers.get('cache-control'), 'no-store')
+    const payload = await response.json() as { value: { revision: string; models?: { id: string }[]; hasWebKey: boolean } }
+    for (const value of [initialKey, updatedKey, webKey]) assert.equal(JSON.stringify(payload).includes(value), false)
+    return payload.value
+  }
+  const cold = await get('none')
+  assert.match(cold.revision, /^[0-9a-f]{32}$/)
+  assert.deepEqual(cold.models?.map(m => m.id), ['a', 'b'])
+  await callRoute(ctx.routes, SETTINGS_API, 'POST', { webKey })
+  const warm = await get(cold.revision)
+  assert.equal(warm.models, undefined)
+  assert.equal(warm.hasWebKey, true)
+  await callRoute(ctx.routes, SETTINGS_API, 'POST', { apiKey: updatedKey })
+  const changed = await get(cold.revision)
+  assert.notEqual(changed.revision, cold.revision)
+  assert.ok(changed.models)
+  await callRoute(ctx.routes, SETTINGS_API, 'POST', { enabledModels: ['a'] })
+  assert.notEqual((await get(changed.revision)).revision, changed.revision)
+})
+
+test('the first request waits for disk only, and a late startup cannot replay old settings', { timeout: 7000 }, async t => {
+  const { writeFileSync } = await import('node:fs')
+  const storedKey = crypto.randomUUID()
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-gate-'))
+  let first!: () => void
+  const started = new Promise<void>(resolve => { first = resolve })
+  let release!: () => void
+  const server = createServer((req, res) => {
+    const old = req.headers.authorization === `Bearer ${storedKey}`
+    const respond = () => res.end(JSON.stringify({ data: [{ id: old ? 'old' : 'new' }] }))
+    if (!old) return respond()
+    release = respond
+    first()
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const address = server.address()
+  assert.ok(address && typeof address === 'object')
+  const baseUrl = `http://127.0.0.1:${address.port}`
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify({ baseUrl, apiKey: storedKey, enabledModels: ['old'] }))
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  apply(ctx, { dataDir: dir })
+  const initial = await callRoute(ctx.routes, SETTINGS_API, 'GET')
+  assert.equal((initial.payload as { value: { baseUrl: string } }).value.baseUrl, baseUrl)
+  await started
+  assert.equal((await callRoute(ctx.routes, SETTINGS_API, 'POST', { apiKey: crypto.randomUUID(), enabledModels: ['new'] })).status, 200)
+  release()
+  await settled(5)
+  const view = await callRoute(ctx.routes, SETTINGS_API, 'GET')
+  assert.deepEqual((view.payload as { value: { enabledModels: string[] } }).value.enabledModels, ['new'])
+  const rows = await callRoute(ctx.routes, MODELS_API, 'GET')
+  assert.deepEqual((rows.payload as { value: { models: { id: string }[] } }).value.models.map(m => m.id), ['new'])
+})
+
+test('an unreadable first read fails closed and can be retried after repair', async t => {
+  const { writeFileSync, readFileSync } = await import('node:fs')
+  const { server, origin } = await withServer(gatewayBody)
+  t.after(() => server.close())
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-retry-'))
+  const path = join(dir, 'settings.json')
+  writeFileSync(path, '{bad')
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  apply(ctx, { dataDir: dir })
+  assert.equal((await callRoute(ctx.routes, SETTINGS_API, 'GET')).status, 500)
+  assert.equal((await callRoute(ctx.routes, SETTINGS_API, 'POST', { enabledModels: [] })).status, 500)
+  assert.equal(readFileSync(path, 'utf8'), '{bad')
+  writeFileSync(path, JSON.stringify({ baseUrl: origin, apiKey: 'new' }))
+  const retried = await callRoute(ctx.routes, SETTINGS_API, 'GET')
+  assert.equal((retried.payload as { value: { baseUrl: string } }).value.baseUrl, origin)
+})
+
+test('guarded discovery and background refresh share the canonical plugin-config endpoint', async t => {
+  const key = crypto.randomUUID()
+  const calls: { url: string; auth: string | null }[] = []
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const req = new Request(input, init)
+    calls.push({ url: req.url, auth: req.headers.get('authorization') })
+    return Response.json(gatewayBody)
+  })
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  apply(ctx, {
+    baseUrl: 'https://Gateway.Example.COM:443/Team/v1///', apiKey: `  ${key}\n`,
+    dataDir: mkdtempSync(join(tmpdir(), 'magpie-normalized-')), refreshSeconds: 3600,
+  })
+  t.after(() => { for (const dispose of ctx.disposers) dispose() })
+  const read = ctx.routes.find(entry => entry.path === SETTINGS_API)!
+  const snapshot = await read.fetch(new Request('http://internal' + SETTINGS_API, {
+    headers: { 'x-magpie-models-revision': 'none' },
+  }))
+  const { value } = await snapshot.json() as { value: { account: string; baseUrl: string } }
+  assert.match(value.account, /^[0-9a-f]{32}$/)
+  const route = ctx.routes.find(entry => entry.path === DISCOVER_API)!
+  const discover = (body: object) => route.fetch(new Request('http://internal' + DISCOVER_API, {
+    method: 'POST', headers: { 'x-magpie-account': value.account }, body: JSON.stringify(body),
+  }))
+  const response = await discover({})
+  assert.equal(response.status, 200)
+  assert.equal((await response.json() as { value: { count: number } }).value.count, 2)
+  assert.equal(value.baseUrl, 'https://gateway.example.com/Team/v1')
+  assert.ok(!JSON.stringify(value).includes(key))
+  assert.equal((await discover({ baseUrl: value.baseUrl + '/', apiKey: ` ${key} ` })).status, 200)
+  assert.ok(calls.length >= 3, 'warm-up and both explicit discoveries reached the gateway')
+  assert.ok(calls.every(call => call.url === value.baseUrl + '/models' && call.auth === `Bearer ${key}`))
+  const before = calls.length
+  assert.equal((await discover({ baseUrl: 'https://gateway.example.com/team/v1' })).status, 409)
+  assert.equal((await discover({ apiKey: crypto.randomUUID() })).status, 409)
+  assert.equal(calls.length, before, 'different credentials must not be probed')
+})
+
+test('a timer tick during guarded discovery does not report an account change', { timeout: 5000 }, async t => {
+  const timer = new Promise<() => void>(resolve => {
+    t.mock.method(globalThis, 'setInterval', (tick: () => void) => {
+      resolve(tick)
+      return { unref() {} }
+    })
+  })
+  let started!: () => void
+  const waiting = new Promise<void>(resolve => { started = resolve })
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    const call = ++calls
+    if (call === 2) {
+      started()
+      await gate
+    }
+    return Response.json({ data: [{ id: call === 2 ? 'manual' : 'background' }] })
+  })
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  apply(ctx, { baseUrl: 'https://example.invalid/v1', apiKey: crypto.randomUUID(), dataDir: mkdtempSync(join(tmpdir(), 'magpie-tick-')) })
+  t.after(() => { release(); for (const dispose of ctx.disposers) dispose() })
+  const tick = await timer // The initial refresh has finished.
+  const read = ctx.routes.find(r => r.path === SETTINGS_API)!
+  const snapshot = await read.fetch(new Request('http://internal' + SETTINGS_API, { headers: { 'x-magpie-models-revision': 'none' } }))
+  const { value: { account } } = await snapshot.json() as { value: { account: string } }
+  const pending = ctx.routes.find(r => r.path === DISCOVER_API)!.fetch(new Request('http://internal' + DISCOVER_API, {
+    method: 'POST', headers: { 'x-magpie-account': account }, body: '{}',
+  }))
+  await waiting
+  tick()
+  assert.equal(calls, 3, 'warm-up, manual discovery and the timer all reached the gateway')
+  release()
+  const response = await pending
+  assert.equal(response.status, 200)
+  assert.equal((await response.json() as { value: { account: string } }).value.account, account)
+  const rows = await callRoute(ctx.routes, MODELS_API, 'GET')
+  assert.deepEqual((rows.payload as { value: { models: { id: string }[] } }).value.models.map(m => m.id), ['manual'])
+})
+
+test('a stale form or a changed origin cannot borrow saved credentials', async t => {
+  const a = 'https://old.example/v1', b = 'https://new.example/v1'
+  const seen: string[] = []
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const req = new Request(input, init)
+    seen.push(req.url)
+    return Response.json(gatewayBody)
+  })
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-origins-'))
+  apply(ctx, { dataDir: dir, baseUrl: a, apiKey: crypto.randomUUID() })
+  t.after(() => { for (const dispose of ctx.disposers) dispose() })
+  const read = ctx.routes.find(r => r.path === SETTINGS_API)!
+  const initial = await read.fetch(new Request('http://internal' + SETTINGS_API, { headers: { 'x-magpie-models-revision': 'none' } }))
+  const { value: { account } } = await initial.json() as { value: { account: string } }
+  const send = (path: string, body: object, owner?: string) => ctx.routes.find(r => r.path === path)!.fetch(
+    new Request('http://internal' + path, { method: 'POST', headers: owner ? { 'x-magpie-account': owner } : {}, body: JSON.stringify(body) }),
+  )
+  const webKey = crypto.randomUUID()
+  assert.equal((await send(SETTINGS_API, {webKey}, account)).status, 200)
+  const probes = [TEST_API, SEARCH_TEST_API, MCP_TEST_API, DISCOVER_API]
+  const before = seen.length
+  for (const path of [...probes, SETTINGS_API]) assert.equal((await send(path, { baseUrl: b, apiKey: ' ' })).ok, false)
+  assert.equal(seen.length, before)
+  const saved = await send(SETTINGS_API, { baseUrl: b, apiKey: crypto.randomUUID() }, account)
+  assert.equal(saved.status, 200)
+  assert.equal((await saved.json() as {value: {hasWebKey: boolean}}).value.hasWebKey, false)
+  assert.ok(!readFileSync(join(dir, 'settings.json'), 'utf8').includes(webKey))
+  const after = seen.length
+  for (const path of [...probes, SKILLS_SYNC_API]) assert.equal((await send(path, { baseUrl: a }, account)).status, 409)
+  assert.equal(seen.length, after)
+})
+
+test('a selection cannot be discovered with unsaved credentials or applied after switching accounts', async t => {
+  const { server, origin } = await withServer(gatewayBody)
+  t.after(() => server.close())
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  apply(ctx, { dataDir: mkdtempSync(join(tmpdir(), 'magpie-account-')), baseUrl: origin, apiKey: 'a' })
+  const guarded = async (path: string, account?: string, body?: object) => {
+    const route = ctx.routes.find(entry => entry.path === path)!
+    return route.fetch(new Request(`http://internal${path}`, {
+      method: body ? 'POST' : 'GET',
+      headers: { 'x-magpie-models-revision': 'none', ...(account ? { 'x-magpie-account': account } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    }))
+  }
+  const read = async () => (await (await guarded(SETTINGS_API)).json() as { value: { account: string; enabledModels?: string[] } }).value
+  const { account } = await read()
+  assert.match(account, /^[a-f0-9]{32}$/)
+  assert.equal((await guarded(DISCOVER_API, account, { apiKey: 'b' })).status, 409)
+  assert.equal((await guarded(SETTINGS_API, account, { apiKey: 'b', enabledModels: ['a'] })).status, 409)
+  assert.equal((await guarded(DISCOVER_API, account, {})).status, 200)
+  assert.equal((await guarded(SETTINGS_API, account, { apiKey: 'b' })).status, 200)
+  assert.equal((await guarded(SETTINGS_API, account, { enabledModels: ['a'] })).status, 409)
+  assert.equal((await guarded(MODELS_API, account)).status, 409)
+  assert.equal((await read()).enabledModels, undefined)
+})
+
 test('POST settings persists the allowlist, narrows the picker, and validates', async (t) => {
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
@@ -636,6 +865,8 @@ test('discover asks the endpoint the form shows, not the saved one', async (t) =
   const found = await callRoute(ctx.routes, DISCOVER_API, 'POST', { baseUrl: typed.origin, apiKey: 'typed-key' })
   const value = (found.payload as { value: { models: Array<{ id: string }> } }).value
   assert.deepEqual(value.models.map((row) => row.id), ['typed-only'])
+  const listed = await callRoute(ctx.routes, MODELS_API, 'GET')
+  assert.doesNotMatch(JSON.stringify(listed.payload), /typed-only/)
 })
 
 test('discover reports gateway failures and a missing key instead of throwing', async (t) => {
@@ -1193,6 +1424,37 @@ test('同时提交搜索配置与开关时保证原子性：mutate 失败不写 
   assert.equal((failedSave.payload as { ok: boolean }).ok, false)
   assert.match((failedSave.payload as { error: string }).error, /unreadable/)
   assert.equal(ctxB.webConfig.searchProvider, 'deepseek-search-api', 'store.save 失败后 web.searchProvider 必须回滚到原值')
+})
+
+test('disabling MCP invalidates a pending tool listing', async t => {
+  let ready!: () => void, release!: () => void
+  const started = new Promise<void>(resolve => { ready = resolve })
+  const wait = new Promise<void>(resolve => { release = resolve })
+  const server = createServer(async (req, res) => {
+    res.setHeader('content-type', 'application/json')
+    if (req.url?.endsWith('/models')) return res.end(JSON.stringify(gatewayBody))
+    let text = ''
+    for await (const chunk of req) text += chunk
+    const body = JSON.parse(text || '{}') as { method?: string; id?: number }
+    if (body.method !== 'tools/list') { res.writeHead(202); res.end(); return }
+    ready()
+    await wait
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { tools: [{ name: 'demo__late' }] } }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => { release(); server.closeAllConnections(); server.close() })
+  const address = server.address()
+  assert.ok(address && typeof address === 'object')
+  __resetSettingsRoutes()
+  const ctx = stubContext()
+  apply(ctx, { baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKey: crypto.randomUUID(), dataDir: mkdtempSync(join(tmpdir(), 'magpie-mcp-delay-')) })
+  t.after(() => { for (const dispose of ctx.disposers) dispose() })
+  const enabled = callRoute(ctx.routes, SETTINGS_API, 'POST', { mcpEnabled: true })
+  await Promise.race([started, enabled.then(() => { throw new Error('expected a pending tools/list') })])
+  assert.equal((await callRoute(ctx.routes, SETTINGS_API, 'POST', { mcpEnabled: false })).status, 200)
+  release()
+  await enabled
+  assert.equal(ctx.registeredTools.size, 0)
 })
 
 test('MCP tools stay off until enabled; small hubs register direct, large hubs go on-demand', async (t) => {

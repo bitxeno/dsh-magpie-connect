@@ -3,6 +3,7 @@ import { Button, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { text } from './i18n.ts'
 import {
   disableOne,
+  effectiveModelIds,
   enabledAfterAdopt,
   initialPicked,
   toggleAllPicked,
@@ -26,10 +27,8 @@ import {
  * The dialog offers the gateway's live directory; ticking rows and applying
  * replaces the allowlist with exactly those rows.
  *
- * Fetching asks the endpoint **the form currently shows** — including a key
- * typed but not yet saved — so filling in a gateway is one pass instead of
- * save-then-return. The reply is candidates the user picks from, never
- * configuration written behind them.
+ * Candidates belong to the saved connection. Editing credentials invalidates
+ * the picker, so its selection cannot be applied to an unrelated account.
  */
 
 export type { CandidateRow, ModelRow }
@@ -48,13 +47,6 @@ export interface ModelListEditorProps {
    * message; the editor owns showing it.
    */
   onFetch: () => Promise<readonly CandidateRow[]>
-  /**
-   * Re-read the gateway's directory into the list. The dialog asks the endpoint
-   * the form shows — which may be newer than the one the list was read from —
-   * so after a successful fetch the list is re-read and a model the user ticks
-   * has a row to appear in.
-   */
-  onRefresh: () => Promise<void>
   /** Replace the allowlist (`undefined` = restore inheritance). */
   onEnabledChange: (enabled: string[] | undefined) => void
   /** Disable every control (a pending save/probe). */
@@ -155,7 +147,7 @@ function filterRows(rows: readonly ModelRow[], query: string): readonly ModelRow
  * @returns the model-list editor.
  */
 export function ModelListEditor(props: ModelListEditorProps): unknown {
-  const { models, enabled, onFetch, onRefresh, onEnabledChange, disabled, fetchable, status } = props
+  const { models, enabled, onFetch, onEnabledChange, disabled, fetchable, status } = props
   const [filter, setFilter] = useState('')
   const [busy, setBusy] = useState(false)
   /** Fetch/discovery failure — distinct from the autosave failure in `props.failure`. */
@@ -171,10 +163,8 @@ export function ModelListEditor(props: ModelListEditorProps): unknown {
   // is the server's copy of the same fact as of the last read. Rendering from
   // the row made a delete invisible until the next refresh re-read the list.
   const inheriting = enabled === undefined
-  const offeredIds = useMemo(
-    () => (enabled === undefined ? new Set(models.filter((row) => row.enabled).map((row) => row.id)) : new Set(enabled)),
-    [models, enabled],
-  )
+  const effectiveIds = useMemo(() => effectiveModelIds(models, enabled), [models, enabled])
+  const offeredIds = useMemo(() => new Set(effectiveIds), [effectiveIds])
   const enabledRows = useMemo(() => models.filter((row) => offeredIds.has(row.id)), [models, offeredIds])
   const visibleRows = useMemo(() => filterRows(enabledRows, filter), [enabledRows, filter])
 
@@ -211,10 +201,6 @@ export function ModelListEditor(props: ModelListEditorProps): unknown {
         setFetchFailure(text('fetchEmpty'))
         return
       }
-      // The dialog asked the endpoint the form shows, so the list may be
-      // holding an older directory. Re-read it before the user adopts: a model
-      // they tick here needs a row to land in.
-      await onRefresh().catch(() => {})
       setCandidateQuery('')
       setCandidates(found)
       setPicked(initialPicked(found, offeredIds))
@@ -226,7 +212,7 @@ export function ModelListEditor(props: ModelListEditorProps): unknown {
   }
 
   const adoptPicked = (): void => {
-    if (candidates === undefined) return
+    if (disabled || busy || candidates === undefined) return
     // The selection replaces the allowlist: only what is ticked here is offered
     // afterwards. A model the gateway stopped listing is therefore dropped from
     // the list, and cannot return until it is added again.
@@ -307,7 +293,7 @@ export function ModelListEditor(props: ModelListEditorProps): unknown {
                 disabled={disabled}
                 title={text('removeHint')}
                 aria-label={`${text('remove')} ${row.id}`}
-                onClick={() => onEnabledChange(disableOne(enabled ?? [], row.id))}
+                onClick={() => onEnabledChange(disableOne(effectiveIds, row.id))}
               >
                 {text('remove')}
               </button>
@@ -343,7 +329,7 @@ export function ModelListEditor(props: ModelListEditorProps): unknown {
             <Button variant="outline" onClick={closePicker}>
               {text('cancel')}
             </Button>
-            <Button variant="primary" onClick={adoptPicked}>
+            <Button variant="primary" disabled={working} onClick={adoptPicked}>
               {text('fetchAdopt')}
             </Button>
           </>

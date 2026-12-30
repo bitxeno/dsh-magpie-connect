@@ -81,6 +81,7 @@ export interface WebSearchBindingState {
 export interface SettingsBackend {
     store: SettingsStore;
     catalog: ModelCatalog;
+    ensureReady: () => Promise<void>;
     patchEndpoint: {
         baseUrl: string;
         apiKey: string;

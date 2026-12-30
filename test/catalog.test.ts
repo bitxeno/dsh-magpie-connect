@@ -221,9 +221,10 @@ test('a key-only change re-points the catalog and re-fetches with the new key', 
   try {
     await catalog.refreshOnce()
     catalog.setEndpoint('http://127.0.0.1:3425/v1', 'rotated-key')
+    assert.equal(catalog.snapshot().total, 0)
     await catalog.refreshOnce()
     assert.deepEqual(auth, ['Bearer test-key', 'Bearer rotated-key'])
-    // Same gateway, new credential: the live directory stays.
+    // Only the fresh response can repopulate the directory.
     assert.equal(catalog.list().length, 4)
   } finally {
     catalog.stop()
@@ -241,11 +242,133 @@ test('setEndpoint is a no-op when neither the root nor the key moved', async () 
   try {
     await catalog.refreshOnce()
     assert.equal(announced.length, 1, 'the first fill announces')
-    catalog.setEndpoint('http://127.0.0.1:3425/v1/', 'rotated-key')
+    catalog.setEndpoint('http://127.0.0.1:3425/v1/', 'test-key')
     assert.equal(announced.length, 1, 'a redundant re-point does not announce')
   } finally {
     catalog.stop()
   }
+})
+
+test('a key switch rejects old replies and the previous account’s disk fallback', async () => {
+  const { mkdtempSync, writeFileSync, readFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const cachePath = join(mkdtempSync(join(tmpdir(), 'magpie-switch-')), 'models.json')
+  const old = JSON.stringify({ version: 3, updatedAt: Date.now(), entries: [{ id: 'legacy-private' }] })
+  writeFileSync(cachePath, old)
+  const baseUrl = 'https://example.invalid/v1'
+  let finish!: () => void
+  let reads = 0
+  const catalog = new ModelCatalog({ baseUrl, apiKey: 'first', cachePath, fetchImpl: async () => {
+    const call = ++reads
+    if (call === 2) await new Promise<void>(resolve => { finish = resolve })
+    if (call === 3) throw Error('unavailable')
+    return Response.json({ data: [{ id: 'only-in-first' }] })
+  } })
+  await catalog.refreshOnce()
+  assert.ok(catalog.directory().includes('only-in-first'))
+  const revision = catalog.revision
+  const delayed = catalog.refreshOnce()
+  const nextKey = crypto.randomUUID()
+  catalog.setEndpoint(baseUrl, nextKey)
+  assert.notEqual(catalog.revision, revision)
+  assert.equal(catalog.getEntry('only-in-first'), undefined)
+  await catalog.refreshOnce()
+  assert.equal(catalog.getEntry('only-in-first'), undefined)
+  finish()
+  await delayed
+  assert.equal(catalog.getEntry('only-in-first'), undefined)
+  assert.equal(catalog.getEntry('legacy-private'), undefined)
+  const restarted = new ModelCatalog({ baseUrl, apiKey: nextKey, cachePath, fetchImpl: fakeFetch({ '*': Error('offline') }) })
+  await restarted.refreshOnce()
+  assert.equal(restarted.getEntry('legacy-private'), undefined)
+  assert.equal(restarted.getEntry('only-in-first'), undefined)
+  assert.equal(readFileSync(cachePath, 'utf8'), old)
+})
+
+test('an older refresh cannot undo discovery or cross an A to B to A switch', async () => {
+  let release!: () => void
+  const root = 'https://example.invalid/v1'
+  const catalog = new ModelCatalog({ baseUrl: root, apiKey: 'A', fetchImpl: async () => {
+    await new Promise<void>(resolve => { release = resolve })
+    return Response.json({ data: [{ id: 'stale' }] })
+  } })
+  const delayed = catalog.refreshOnce()
+  const fresh = decodeMagpieModels({ data: [{ id: 'new' }] })
+  const discovery = catalog.beginRead()
+  assert.equal(catalog.adoptDirectory(fresh, discovery), true)
+  release()
+  await delayed
+  assert.deepEqual(catalog.directory(), ['new'])
+  const oldAccount = catalog.account
+  const oldDiscovery = catalog.beginRead()
+  catalog.setEndpoint(root, 'B')
+  catalog.setEndpoint(root, 'A')
+  assert.notEqual(catalog.account, oldAccount)
+  assert.equal(catalog.adoptDirectory(fresh, oldDiscovery), false)
+  assert.equal(catalog.getEntry('new'), undefined)
+})
+
+test('a refresh started during discovery cannot overwrite the adopted rows or error state', async () => {
+  for (const fails of [false, true]) {
+    let release!: () => void
+    let calls = 0
+    const catalog = new ModelCatalog({ baseUrl: 'https://example.invalid/v1', fetchImpl: async () => {
+      if (++calls === 1) {
+        await new Promise<void>(resolve => { release = resolve })
+        if (fails) throw Error('late refresh')
+        return Response.json({ data: [{ id: 'stale' }] })
+      }
+      return Response.json({ data: [{ id: 'next' }] })
+    } })
+    const ticket = catalog.beginRead()
+    const delayed = catalog.refreshOnce()
+    const adopted = catalog.adoptDirectory(decodeMagpieModels({ data: [{ id: 'manual' }] }), ticket)
+    const revision = catalog.revision
+    release()
+    await delayed
+    assert.equal(adopted, true)
+    assert.equal(catalog.revision, revision)
+    assert.deepEqual(catalog.directory(), ['manual'])
+    assert.equal(catalog.lastError, '')
+    await catalog.refreshOnce()
+    assert.deepEqual(catalog.directory(), ['next'])
+  }
+})
+
+test('a failed refresh cannot cancel discovery, but a newer discovery or disposal can', async () => {
+  const catalog = new ModelCatalog({ baseUrl: 'https://example.invalid/v1', fetchImpl: fakeFetch({ '*': Error('offline') }) })
+  const fresh = decodeMagpieModels({ data: [{ id: 'fresh' }] })
+  const old = catalog.beginRead()
+  const current = catalog.beginRead()
+  await catalog.refreshOnce()
+  assert.match(catalog.lastError, /offline/)
+  assert.equal(catalog.adoptDirectory(fresh, old), false)
+  assert.equal(catalog.adoptDirectory(fresh, current), true)
+  assert.equal(catalog.adoptDirectory(fresh, current), false, 'an adopted ticket is single-use')
+  assert.equal(catalog.lastError, '')
+  const pending = catalog.beginRead()
+  catalog.stop()
+  assert.equal(catalog.adoptDirectory(fresh, pending), false)
+})
+
+test('stopping during a refresh prevents late status writes and invalidations', async () => {
+  const events: string[] = []
+  let release!: () => void
+  const catalog = new ModelCatalog({
+    baseUrl: 'https://example.invalid/v1',
+    fetchImpl: async () => {
+      await new Promise<void>(resolve => { release = resolve })
+      return Response.json(gatewayBody)
+    },
+    onRefresh: () => events.push('status'),
+    onInvalidate: () => events.push('invalidate'),
+  })
+  const pending = catalog.refreshOnce()
+  catalog.stop()
+  release()
+  await pending
+  assert.deepEqual(events, [])
 })
 
 test('ModelCatalog exposes the live list with per-model metadata', async () => {

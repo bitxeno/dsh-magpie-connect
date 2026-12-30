@@ -1,7 +1,7 @@
 import { NS, EN, ZH, setLocaleRuntime, text, type LocaleRuntime } from './i18n.ts'
 import { installSettingsNavIcon } from './nav-icon.ts'
 import { MagpieSectionIcon } from './section-icon.tsx'
-import { MagpieSettings } from './page.tsx'
+import { MagpieSettings, resetSettingsPage } from './page.tsx'
 import { MagpieTraceButton } from './trace-button.tsx'
 
 interface Slots {
@@ -20,6 +20,7 @@ export interface ClientContext {
   locale: ClientLocale
   slots: Slots
   effect(fn: () => () => void, label?: string): unknown
+  on?(event: 'connection/reset', listener: () => void): unknown
 }
 
 /** The `/api/magpie-settings` reply, narrowed to what the composer needs. */
@@ -63,6 +64,8 @@ function registerDictionaries(ctx: ClientContext): void {
 
 export function apply(ctx: ClientContext): void {
   setLocaleRuntime(ctx.locale as unknown as LocaleRuntime)
+  ctx.on?.('connection/reset', resetSettingsPage)
+  ctx.effect(() => resetSettingsPage, 'dsh-magpie-connect: settings cache')
   try {
     ctx.effect(
       () => {

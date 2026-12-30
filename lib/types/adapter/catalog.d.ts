@@ -4,8 +4,8 @@
  * Single source: `GET {baseUrl}/models` already curates the servable set
  * with full per-model metadata (modalities, native endpoints, reasoning
  * ladders, context limits). There is no paid/free filter — everything listed
- * is exposed. A disk cache plus a compile-time static snapshot covers gateway
- * outages (the plugin still registers, the picker still lists).
+ * is exposed. Authenticated directories stay in memory. On an offline cold
+ * start only the built-in snapshot is safe to use with a gateway key.
  *
  * The gateway guards that endpoint with the same Bearer key as inference, so
  * every fetch here carries it: a keyless refresh is answered 401 and the
@@ -131,6 +131,12 @@ export declare class ModelCatalog {
     refreshOnce(): Promise<void>;
     /** Whether a gateway API root is configured (empty baseUrl = not configured). */
     get configured(): boolean;
+    /** Changes whenever the directory or its allowlist changes, including on reload. */
+    get revision(): string;
+    /** Opaque endpoint generation, independent of both the key and row changes. */
+    get account(): string;
+    /** A manual read supersedes older reads. A timer tick must not cancel it. */
+    beginRead(): number;
     /**
      * Adopt a directory the settings page just read from the gateway.
      *
@@ -147,7 +153,7 @@ export declare class ModelCatalog {
      * @param entries - the decoded gateway directory just fetched.
      * @returns whether the directory was adopted.
      */
-    adoptDirectory(entries: Map<string, MagpieModelEntry>): boolean;
+    adoptDirectory(entries: Map<string, MagpieModelEntry>, ticket?: number): boolean;
     refreshModels(): Promise<void>;
     getEntry(model: string): MagpieModelEntry | undefined;
     /**
@@ -173,10 +179,8 @@ export declare class ModelCatalog {
      * change).
      *
      * The key is part of the identity here, not just the URL: the gateway's
-     * `GET /models` is key-guarded, so a key-only edit — the common case of
-     * pasting a fresh key — must re-read the directory too. When only the key
-     * moves the live entries are kept and merely re-fetched; when the root
-     * moves they are dropped, because they describe a different gateway.
+     * `GET /models` is key-guarded. Even the same gateway can return different
+     * directories to two accounts, so discard rows and ignore outstanding reads.
      * @param baseUrl - the versioned API root ('' = unconfigured).
      * @param apiKey - the gateway credential sent as a Bearer header.
      */

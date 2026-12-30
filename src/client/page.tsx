@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives'
 import { NS, text, useLocaleRevision } from './i18n.ts'
 import { ModelListEditor, type CandidateRow, type ModelRow } from './model-list.tsx'
-import { createWriteQueue } from './write-queue.ts'
-import { PENDING_RETRY_DELAY_MS, shouldRetryPending, type SnapshotStatus } from './load-retry.ts'
+import { createModelPoller, createSettingsWrites } from './settings-session.ts'
+import { SETTINGS_API, settingsCache } from './settings-cache.ts'
 import type { MagpieSearchMode, MagpieSettingsView, McpServerStatusView, SkillsDirMode } from '../settings.ts'
 import type { SkillsKeptEntry, SkillsSyncResult } from '../skills-sync.ts'
 
@@ -98,14 +98,26 @@ interface Envelope {
  */
 const REQUEST_TIMEOUT_MS = 30_000
 
-async function request(path: string, method = 'GET', body?: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<unknown> {
+async function request(path: string, method = 'GET', body?: unknown, options: {
+  revision?: string; account?: string; signal?: AbortSignal; timeoutMs?: number
+} = {}): Promise<unknown> {
+  const { revision, account, signal, timeoutMs = REQUEST_TIMEOUT_MS } = options
+  signal?.throwIfAborted()
+  if (method === 'POST' && (path === SETTINGS_API || path === '/api/magpie-discover')) settingsCache.clear()
   const controller = new AbortController()
+  const cancel = () => controller.abort()
+  signal?.addEventListener('abort', cancel, { once: true })
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   let response: Response
   try {
     response = await fetch(path, {
       method,
-      headers: { accept: 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      headers: {
+        accept: 'application/json',
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        ...(revision !== undefined ? { 'x-magpie-models-revision': revision } : {}),
+        ...(account !== undefined ? { 'x-magpie-account': account } : {}),
+      },
       cache: 'no-store',
       signal: controller.signal,
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -116,7 +128,9 @@ async function request(path: string, method = 'GET', body?: unknown, timeoutMs =
     throw new Error(cause instanceof Error && cause.name === 'AbortError' ? text('requestTimeout') : String(cause))
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', cancel)
   }
+  if (response.status === 409) throw new Error(text('accountChanged'))
   let payload: Envelope
   try {
     payload = (await response.json()) as Envelope
@@ -127,51 +141,6 @@ async function request(path: string, method = 'GET', body?: unknown, timeoutMs =
     throw new Error(typeof payload?.error === 'string' ? payload.error : text('requestFailed', { status: response.status }))
   }
   return payload.value
-}
-
-/**
- * Persist one allowlist change. Sends only `enabledModels`, so an autosave can
- * never re-commit credentials the user is still editing.
- * @param enabled - the allowlist to store (`undefined` = inherit the directory).
- * @returns when the host has accepted it.
- */
-async function saveEnabledModels(enabled: string[] | undefined): Promise<void> {
-  // JSON has no `undefined`, so inheritance is expressed by omitting the key —
-  // which is how the route reads "no opinion" for a partial payload.
-  await request('/api/magpie-settings', 'POST', enabled === undefined ? {} : { enabledModels: enabled })
-}
-
-/**
- * Persist the composer-icon toggle. Sent alone, so flipping it can never
- * re-commit credentials the user is still editing (the same rule the model
- * list's autosave follows).
- */
-async function saveShowComposerIcon(show: boolean): Promise<void> {
-  await request('/api/magpie-settings', 'POST', { showComposerIcon: show })
-}
-
-/** Persist only the Web Key, so it never re-commits URL/API key fields. */
-async function saveWebKey(webKey: string): Promise<MagpieSettingsView> {
-  return (await request('/api/magpie-settings', 'POST', { webKey })) as MagpieSettingsView
-}
-
-/** 单独保存网页搜索设置（与连接凭据隔离，不会误提交编辑中的地址或 Key）。 */
-async function saveSearchSettings(payload: {
-  searchMode?: MagpieSearchMode
-  searchModel?: string
-  searchActive?: boolean
-}): Promise<MagpieSettingsView> {
-  return (await request('/api/magpie-settings', 'POST', payload)) as MagpieSettingsView
-}
-
-/** 单独保存 MCP Hub 开关（与连接凭据隔离，不会误提交编辑中的地址或 Key）。 */
-async function saveMcpEnabled(enabled: boolean): Promise<MagpieSettingsView> {
-  return (await request('/api/magpie-settings', 'POST', { mcpEnabled: enabled })) as MagpieSettingsView
-}
-
-/** 单独保存「隐藏 get_skill」开关，保存后 Host 会立即重新对齐 MCP 工具集。 */
-async function saveMcpHideGetSkill(hide: boolean): Promise<MagpieSettingsView> {
-  return (await request('/api/magpie-settings', 'POST', { mcpHideGetSkill: hide })) as MagpieSettingsView
 }
 
 /** Props of {@link CollapsibleCard}. */
@@ -218,8 +187,38 @@ function CollapsibleCard({ title, status, statusOn, open, onToggle, children }: 
   )
 }
 
+let connectionGeneration = 0
+let connectionWrites = createSettingsWrites()
+const listeners = new Set<() => void>()
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => listeners.delete(listener)
+}
+
+/** A reconnect can switch profiles. Drop even an open form and its drafts. */
+export function resetSettingsPage(): void {
+  connectionWrites.cancel()
+  connectionWrites = createSettingsWrites()
+  settingsCache.clear()
+  connectionGeneration += 1
+  for (const listener of listeners) listener()
+}
+
 export function MagpieSettings(): unknown {
+  const generation = useSyncExternalStore(subscribe, () => connectionGeneration)
+  const first = useRef(generation)
+  return <SettingsForm key={generation} reconnected={generation !== first.current} />
+}
+
+function SettingsForm({ reconnected }: { reconnected: boolean }): unknown {
   useLocaleRevision()
+  const [writes] = useState(() => connectionWrites)
+  const account = useRef<string | undefined>(undefined)
+  const active = useRef(false)
+  const modelEdit = useRef(0)
+  const [attempt, setAttempt] = useState(0)
+  const [savedUrl, setSavedUrl] = useState('')
+  const [refreshState, setRefreshState] = useState<'pending' | 'ready' | 'failed'>('ready')
   const [baseUrl, setBaseUrl] = useState('')
   const [apiKey, setApiKey] = useState('')
   const [webKey, setWebKey] = useState('')
@@ -290,71 +289,49 @@ export function MagpieSettings(): unknown {
   const [searchBusy, setSearchBusy] = useState<'idle' | 'saving' | 'testing'>('idle')
   const [searchNotice, setSearchNotice] = useState<string | undefined>(undefined)
   const [searchError, setSearchError] = useState<string | undefined>(undefined)
-  /**
-   * Set the moment the user touches either credential field. The first read
-   * and any in-flight warm-up then leave those fields alone, so a slow load
-   * cannot overwrite characters typed while it was still on the wire.
-   */
-  const credentialsDirty = useRef(false)
+  const credentialEdits = useRef(0)
+  const edit = credentialEdits.current
+  const owner = account.current
+  const unsaved = baseUrl.trim() !== savedUrl || apiKey.trim() !== ''
   /** 用户开始编辑搜索设置后，阻止慢加载回写覆盖表单。 */
   const searchDirty = useRef(false)
-
-  /**
-   * The model list autosaves: remove and adopt are discrete, deliberate acts,
-   * and the Save button lives in the card above — far enough that a user who
-   * just deleted a row would reasonably never look at it. Writes go through a
-   * queue so clicking remove several times cannot interleave responses and
-   * leave the disk holding an older set than the screen.
-   */
-  const modelsQueue = useRef(
-    createWriteQueue<string[] | undefined>((next) => saveEnabledModels(next), (outcome) => {
-      if (outcome.ok) {
-        setModelsStatus('saved')
-        setModelsError(undefined)
-        return
-      }
-      setModelsStatus('error')
-      setModelsError(outcome.error instanceof Error ? outcome.error.message : String(outcome.error))
+  const write = (fields: object, ticket?: number) => writes.run(async signal => {
+    if (!owner || owner !== account.current) throw new Error(text('accountChanged'))
+    if (ticket !== undefined && ticket !== modelEdit.current) return undefined
+    const result = await request(SETTINGS_API, 'POST', fields, { account: owner, signal }) as MagpieSettingsView & { account?: string }
+    if (!result.account || (result.account !== owner && !('baseUrl' in fields))) throw new Error(text('accountChanged'))
+    account.current = result.account
+    return result
+  })
+  const saveFields = async (fields: object): Promise<MagpieSettingsView> => {
+    const saved = await write(fields)
+    if (!saved) throw new Error(text('accountChanged'))
+    return saved
+  }
+  const [poller] = useState(() => createModelPoller(
+    () => settingsCache.refresh(async (path, revision) => {
+      const expected = account.current
+      const reply = await request(path, 'GET', undefined, { revision, account: expected, signal: writes.signal }) as { account?: string }
+      if (reply.account !== expected || expected !== account.current) throw new Error(text('accountChanged'))
+      return reply
     }),
-  ).current
+    value => setModels(value.models ?? []),
+    setRefreshState,
+  ))
 
   useEffect(() => {
     let alive = true
-    let retry: ReturnType<typeof setTimeout> | undefined
-    /** Bound the retries: a gateway that stays down is a status line, not a spin. */
-    let attempts = 0
-
-    /**
-     * Re-read **only** the model list while the catalog is still warming up.
-     *
-     * Deliberately does not touch `baseUrl`/`apiKey`: the earlier version
-     * re-ran the whole load on every pending tick, which wrote the stored URL
-     * and key back into the form about once a second — typing in the API URL
-     * field looked like it kept re-typing itself. Credentials belong to the
-     * first load and the user's own edits; the model rows are all a warm-up
-     * re-read has any business changing.
-     */
-    const rereadModels = async (): Promise<void> => {
-      const value = (await request('/api/magpie-models')) as { models: ModelRow[]; snapshot?: SnapshotStatus }
-      if (!alive) return
-      setModels(value.models ?? [])
-      if (shouldRetryPending(value.snapshot, attempts)) {
-        attempts += 1
-        retry = setTimeout(() => void rereadModels().catch(() => {}), PENDING_RETRY_DELAY_MS)
-      }
-    }
-
+    active.current = true
     const load = async (): Promise<void> => {
-      const [settingsValue, modelsValue] = await Promise.all([
-        request('/api/magpie-settings'),
-        request('/api/magpie-models'),
-      ])
+      await writes.idle()
       if (!alive) return
-      const settings = settingsValue as MagpieSettingsView
-      const listed = (modelsValue as { models: ModelRow[] }).models ?? []
-      const snapshot = (modelsValue as { snapshot?: SnapshotStatus }).snapshot
-      // A slow first read must not clobber what the user typed meanwhile.
-      if (!credentialsDirty.current) setBaseUrl(settings.baseUrl ?? '')
+      const { settings, models: listed, snapshot } = await settingsCache.load((path, revision) =>
+        request(path, 'GET', undefined, { revision, signal: writes.signal }))
+      if (!alive) return
+      if (!settings.account || typeof settings.baseUrl !== 'string') throw new Error(text('accountChanged'))
+      account.current = settings.account
+      setBaseUrl(settings.baseUrl)
+      setSavedUrl(settings.baseUrl)
       // The credential never comes back; only whether one exists. The input
       // stays empty and its placeholder says the saved key will be kept.
       setHasApiKey(settings.hasApiKey === true)
@@ -388,43 +365,33 @@ export function MagpieSettings(): unknown {
       setSkillsDirs(settings.skillsDirs ?? [])
       setModels(listed)
       setLoaded(true)
-      // The Host answers before its catalog has warmed up, and the first
-      // paint would otherwise freeze on the built-in snapshot — a short list
-      // that looks like the user's saved models were lost. Re-read the rows
-      // until the live directory has landed; never the credentials above.
-      if (shouldRetryPending(snapshot, attempts)) {
-        attempts += 1
-        retry = setTimeout(() => void rereadModels().catch(() => {}), PENDING_RETRY_DELAY_MS)
-      }
+      if (settings.hasApiKey) poller.watch(snapshot)
     }
 
     void load().catch((cause: unknown) => {
       if (!alive) return
       setError(text('loadFailed', { message: cause instanceof Error ? cause.message : String(cause) }))
-      setLoaded(true)
+      setLoaded(false)
     })
     return () => {
       alive = false
-      if (retry !== undefined) clearTimeout(retry)
+      active.current = false
+      poller.cancel()
     }
-  }, [])
+  }, [attempt])
 
+  const canEditModels = () => loaded && active.current && !writes.signal.aborted && !!owner &&
+    owner === account.current && edit === credentialEdits.current && !unsaved && busy === 'idle'
   const fetchCandidates = async (): Promise<readonly CandidateRow[]> => {
-    const result = (await request('/api/magpie-discover', 'POST', { baseUrl, ...(apiKey.trim() === '' ? {} : { apiKey }) })) as { models: CandidateRow[] }
-    return result.models ?? []
-  }
-
-  /**
-   * Re-read the gateway's directory into the list.
-   *
-   * Discovery asks the endpoint the form shows, which can be newer than the one
-   * the list was read from (an unsaved URL, or a key typed after the page
-   * loaded). The list must hold the same directory the dialog is offering,
-   * otherwise a model the user just ticked has no row to appear in.
-   */
-  const refreshModels = async (): Promise<void> => {
-    const value = (await request('/api/magpie-models')) as { models: ModelRow[] }
-    setModels(value.models ?? [])
+    if (!canEditModels()) throw new Error(text('saveBeforeModels'))
+    const result = await request('/api/magpie-discover', 'POST', {}, { account: owner, signal: writes.signal }) as {
+      account?: string; models: CandidateRow[]
+    }
+    if (!canEditModels() || result.account !== owner) throw new Error(text('accountChanged'))
+    poller.cancel()
+    setRefreshState('ready')
+    setModels(result.models.map(row => ({ ...row, enabled: true, source: 'gateway' })))
+    return result.models
   }
 
   /**
@@ -433,11 +400,19 @@ export function MagpieSettings(): unknown {
    * quietly re-commit a URL or key the user is still editing.
    */
   const applyEnabled = (next: string[] | undefined): void => {
+    if (!canEditModels()) return
+    const ticket = ++modelEdit.current
     setEnabled(next)
     setNotice(undefined)
     setModelsStatus('saving')
     setModelsError(undefined)
-    modelsQueue.push(next)
+    void write({ enabledModels: next ?? null }, ticket).then(saved => {
+      if (ticket === modelEdit.current && saved) setModelsStatus('saved')
+    }, (cause: unknown) => {
+      if (ticket !== modelEdit.current) return
+      setModelsStatus('error')
+      setModelsError(cause instanceof Error ? cause.message : String(cause))
+    })
   }
 
   /**
@@ -449,7 +424,7 @@ export function MagpieSettings(): unknown {
     setShowComposerIcon(show)
     setIconStatus('saving')
     setIconError(undefined)
-    saveShowComposerIcon(show).then(
+    saveFields({ showComposerIcon: show }).then(
       () => setIconStatus('saved'),
       (cause: unknown) => {
         setIconStatus('error')
@@ -465,7 +440,7 @@ export function MagpieSettings(): unknown {
     if (webKey.trim() === '') return
     setWebKeyStatus('saving')
     setWebKeyError(undefined)
-    saveWebKey(webKey.trim()).then(
+    saveFields({ webKey: webKey.trim() }).then(
       (saved) => {
         setHasWebKey(saved.hasWebKey === true)
         setWebKey('')
@@ -513,7 +488,7 @@ export function MagpieSettings(): unknown {
     setMcpBusy(true)
     setMcpError(undefined)
     setMcpNotice(undefined)
-    saveMcpEnabled(next).then(
+    saveFields({ mcpEnabled: next }).then(
       (saved) => {
         syncMcpState(saved)
         setMcpNotice(text('mcpSaved'))
@@ -537,7 +512,7 @@ export function MagpieSettings(): unknown {
     setMcpSavingHide(true)
     setMcpError(undefined)
     setMcpNotice(undefined)
-    saveMcpHideGetSkill(next)
+    saveFields({ mcpHideGetSkill: next })
       .then((saved) => {
         syncMcpState(saved)
         setMcpNotice(text('mcpHideGetSkillSaved'))
@@ -565,7 +540,7 @@ export function MagpieSettings(): unknown {
         const result = (await request(MCP_TEST_API, 'POST', {
           baseUrl,
           ...(apiKey.trim() === '' ? {} : { apiKey }),
-        })) as { ok: boolean; toolCount: number; toolNames?: string[]; hubOff?: boolean; error?: string }
+        }, { account: owner, signal: writes.signal })) as { ok: boolean; toolCount: number; toolNames?: string[]; hubOff?: boolean; error?: string }
         if (result.ok === true) {
           setMcpTestResult({
             ok: true,
@@ -601,9 +576,9 @@ export function MagpieSettings(): unknown {
     setSkillsDirMode(next)
     setSkillsSavingDir(true)
     setSkillsDirError(undefined)
-    request('/api/magpie-settings', 'POST', { skillsDirMode: next })
-      .then((value) => {
-        syncSkillsState(value as MagpieSettingsView)
+    saveFields({ skillsDirMode: next })
+      .then((saved) => {
+        syncSkillsState(saved)
         setSkillsResult(undefined)
         setSkillsError(undefined)
       })
@@ -624,9 +599,9 @@ export function MagpieSettings(): unknown {
     setSkillsSavingAuto(true)
     setSkillsAutoError(undefined)
     setSkillsError(undefined)
-    request('/api/magpie-settings', 'POST', { skillsAutoCheck: next })
-      .then((value) => {
-        syncSkillsState(value as MagpieSettingsView)
+    saveFields({ skillsAutoCheck: next })
+      .then((saved) => {
+        syncSkillsState(saved)
       })
       .catch((cause: unknown) => {
         setSkillsAutoError(text('skillsAutoSaveFailed', { message: cause instanceof Error ? cause.message : String(cause) }))
@@ -644,7 +619,7 @@ export function MagpieSettings(): unknown {
     setSkillsResult(undefined)
     void (async () => {
       try {
-        const result = (await request(SKILLS_SYNC_API, 'POST', undefined, 60_000)) as SkillsSyncResult
+        const result = (await request(SKILLS_SYNC_API, 'POST', undefined, { account: owner, signal: writes.signal, timeoutMs: 60_000 })) as SkillsSyncResult
         setSkillsResult(result)
         setSkillsDirs(result.dirs ?? [])
       } catch (cause: unknown) {
@@ -671,7 +646,7 @@ export function MagpieSettings(): unknown {
     const payload = nextActive
       ? { searchMode, searchModel: searchModel.trim(), searchActive: true }
       : { searchActive: false }
-    saveSearchSettings(payload).then(
+    saveFields(payload).then(
       (saved) => {
         searchDirty.current = false
         syncSearchState(saved)
@@ -690,7 +665,7 @@ export function MagpieSettings(): unknown {
     setSearchBusy('saving')
     setSearchError(undefined)
     setSearchNotice(undefined)
-    saveSearchSettings({ searchMode, searchModel: searchModel.trim() }).then(
+    saveFields({ searchMode, searchModel: searchModel.trim() }).then(
       (saved) => {
         searchDirty.current = false
         syncSearchState(saved)
@@ -716,7 +691,7 @@ export function MagpieSettings(): unknown {
           ...(apiKey.trim() === '' ? {} : { apiKey }),
           searchMode,
           searchModel: searchModel.trim(),
-        })) as { count: number; hasContent?: boolean }
+        }, { account: owner, signal: writes.signal })) as { count: number; hasContent?: boolean }
         setSearchNotice(
           result.count === 0 && result.hasContent === true
             ? text('webSearchTestOkContent')
@@ -731,18 +706,27 @@ export function MagpieSettings(): unknown {
   }
 
   const save = async (): Promise<void> => {
+    if (!loaded || !owner) return
+    credentialEdits.current++
+    poller.cancel()
     setBusy('saving')
     setError(undefined)
     setNotice(undefined)
     try {
-      const saved = (await request('/api/magpie-settings', 'POST', {
+      const saved = await saveFields({
         baseUrl,
         ...(apiKey.trim() === '' ? {} : { apiKey }),
-        ...(enabled === undefined ? {} : { enabledModels: enabled }),
-      })) as MagpieSettingsView
+      })
+      if (!active.current) return
       setBaseUrl(saved.baseUrl)
+      setSavedUrl(saved.baseUrl)
       setHasApiKey(saved.hasApiKey)
       setHasWebKey(saved.hasWebKey)
+      if (owner !== account.current) {
+        setWebKey('')
+        setWebKeyStatus('idle')
+        setWebKeyError(undefined)
+      }
       setSearchActive(saved.searchActive === true)
       setSearchRegistered(saved.searchRegistered === true)
       setSearchSwitchable(saved.searchSwitchable === true)
@@ -755,14 +739,13 @@ export function MagpieSettings(): unknown {
       setSkillsDirError(undefined)
       // Never keep typed secrets in component state after they are stored.
       setApiKey('')
-      // Adopt what the server stored, without queueing a write of its own —
-      // that would be a pointless echo of what just landed. The set comes back
-      // as submitted: the store no longer drops ids the directory omits.
+      // The connection save never resubmits an allowlist from the old form.
       setEnabled(saved.enabledModels)
       // A save can move the origin, the key, or the visible set: re-read the
       // rows so the list matches the picker the save just pushed out.
-      await refreshModels()
-      setNotice(text('saved'))
+      setModels([])
+      setNotice(text('connectionSaved'))
+      await poller.reload()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -775,7 +758,7 @@ export function MagpieSettings(): unknown {
     setError(undefined)
     setNotice(undefined)
     try {
-      const result = (await request('/api/magpie-test', 'POST', { baseUrl, ...(apiKey.trim() === '' ? {} : { apiKey }) })) as { count: number }
+      const result = (await request('/api/magpie-test', 'POST', { baseUrl, ...(apiKey.trim() === '' ? {} : { apiKey }) }, { account: owner, signal: writes.signal })) as { count: number }
       setNotice(text('testOk', { count: result.count }))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
@@ -783,6 +766,18 @@ export function MagpieSettings(): unknown {
       setBusy('idle')
     }
   }
+
+  if (!loaded) return (
+    <section style={css.section}>
+      {reconnected ? <p role="status" style={css.hint}>{text('reconnected')}</p> : null}
+      {error === undefined ? <p role="status">{text('loadingSettings')}</p> : (
+        <div style={css.card}>
+          <p role="alert" style={css.error}>{error}</p>
+          <Button variant="outline" onClick={() => { setError(undefined); setAttempt(n => n + 1) }}>{text('retryLoad')}</Button>
+        </div>
+      )}
+    </section>
+  )
 
   const working = busy !== 'idle'
   const incomplete = baseUrl.trim() === '' || (!hasApiKey && apiKey.trim() === '')
@@ -906,19 +901,20 @@ export function MagpieSettings(): unknown {
         </div>
       </header>
 
+      {reconnected ? <p role="status" style={css.hint}>{text('reconnected')}</p> : null}
       <div style={css.card}>
         <h3 style={css.cardTitle}>{text('connection')}</h3>
         <p style={css.hint}>{text('requiredNote')}</p>
         <div style={css.field}>
           <span style={css.label}>{text('baseUrl')}</span>
-          <Input value={baseUrl} placeholder={text('baseUrlPlaceholder')} disabled={working} onChange={(event: { currentTarget: { value: string } }) => { credentialsDirty.current = true; setBaseUrl(event.currentTarget.value) }} />
+          <Input value={baseUrl} placeholder={text('baseUrlPlaceholder')} disabled={working} onChange={(event: { currentTarget: { value: string } }) => { credentialEdits.current++; setNotice(undefined); setBaseUrl(event.currentTarget.value) }} />
         </div>
         <div style={css.field}>
           <span style={css.label}>{text('apiKey')}</span>
-          <Input type="password" value={apiKey} placeholder={text(hasApiKey ? 'apiKeySavedPlaceholder' : 'apiKeyPlaceholder')} disabled={working} onChange={(event: { currentTarget: { value: string } }) => { credentialsDirty.current = true; setApiKey(event.currentTarget.value) }} />
+          <Input type="password" value={apiKey} placeholder={text(hasApiKey ? 'apiKeySavedPlaceholder' : 'apiKeyPlaceholder')} disabled={working} onChange={(event: { currentTarget: { value: string } }) => { credentialEdits.current++; setNotice(undefined); setApiKey(event.currentTarget.value) }} />
         </div>
         <div style={css.row}>
-          <Button variant="primary" disabled={working || incomplete} onClick={() => void save()}>
+          <Button variant="primary" disabled={!loaded || working || incomplete || skillsBusy || webKeyStatus === 'saving'} onClick={() => void save()}>
             {busy === 'saving' ? text('saving') : text('save')}
           </Button>
           <Button variant="outline" disabled={working || incomplete} onClick={() => void testConnection()}>
@@ -960,7 +956,7 @@ export function MagpieSettings(): unknown {
           </span>
         </label>
         <div style={css.row}>
-          <Button variant="outline" disabled={working || webKeyStatus === 'saving' || webKey.trim() === ''} onClick={() => applyWebKey()}>
+          <Button variant="outline" disabled={!loaded || working || webKeyStatus === 'saving' || webKey.trim() === ''} onClick={() => applyWebKey()}>
             {webKeyStatus === 'saving' ? text('saving') : text('save')}
           </Button>
           {webKeyStatus === 'saved' ? <span style={css.ok}>{text('webKeySaved')}</span> : null}
@@ -1178,7 +1174,7 @@ export function MagpieSettings(): unknown {
           <select
             style={css.select}
             value={skillsDirMode}
-            disabled={!loaded || skillsSavingDir || skillsDirSource === 'env'}
+            disabled={!loaded || working || skillsBusy || skillsSavingDir || skillsDirSource === 'env'}
             onChange={(event: { currentTarget: { value: string } }) =>
               changeSkillsDirMode(event.currentTarget.value === 'agents' ? 'agents' : 'dsh')
             }
@@ -1203,7 +1199,7 @@ export function MagpieSettings(): unknown {
         <div style={css.row}>
           <Button
             variant="outline"
-            disabled={!loaded || working || skillsBusy || !skillsReady}
+            disabled={!loaded || working || skillsBusy || skillsSavingDir || !skillsReady}
             onClick={() => syncSkillsNow()}
           >
             {skillsBusy ? text('skillsSyncing') : text('skillsSyncNow')}
@@ -1266,13 +1262,21 @@ export function MagpieSettings(): unknown {
         )}
       </CollapsibleCard>
 
+      {unsaved ? <p role="status" style={css.hint}>{text('saveBeforeModels')}</p> : null}
+      {refreshState === 'pending' ? <p role="status" style={css.hint}>{text('modelsPending')}</p> : null}
+      {refreshState === 'failed' ? (
+        <div style={css.row}>
+          <p role="alert" style={css.error}>{text('modelsUnavailable')}</p>
+          <Button variant="outline" disabled={working || unsaved} onClick={() => void poller.reload()}>{text('retryModels')}</Button>
+        </div>
+      ) : null}
       <ModelListEditor
+        key={edit}
         models={models}
         enabled={enabled}
         onFetch={fetchCandidates}
-        onRefresh={refreshModels}
         onEnabledChange={applyEnabled}
-        disabled={!loaded || working}
+        disabled={!loaded || working || unsaved}
         fetchable={!incomplete}
         status={modelsStatus}
         failure={modelsError}

@@ -25,6 +25,7 @@ export interface ClientContext {
     locale: ClientLocale;
     slots: Slots;
     effect(fn: () => () => void, label?: string): unknown;
+    on?(event: 'connection/reset', listener: () => void): unknown;
 }
 export declare function apply(ctx: ClientContext): void;
 export declare const inject: string[];

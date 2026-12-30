@@ -18,6 +18,15 @@ export declare const EN: {
     save: string;
     saving: string;
     saved: string;
+    loadingSettings: string;
+    retryLoad: string;
+    reconnected: string;
+    accountChanged: string;
+    saveBeforeModels: string;
+    connectionSaved: string;
+    modelsPending: string;
+    modelsUnavailable: string;
+    retryModels: string;
     savingModels: string;
     modelsSaved: string;
     testOk: string;

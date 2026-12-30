@@ -514,6 +514,27 @@ test('image input resolves bytes and streams', async () => {
   assert.equal(seen.length, 1)
 })
 
+test('switching accounts during image resolution aborts before contacting either gateway', async () => {
+  const seen: SeenCall[] = []
+  const catalog = catalogStub({ img: { image: true, reasoning: false } })
+  let account = 'a'
+  const adapter = testAdapter(catalog, {
+    runtime: { baseUrl: () => `https://${account}.example/v1`, apiKey: () => account },
+    providerOverride: cannedProvider([textLeg('unexpected', 'stop')], seen),
+    resolveAttachments: () => ({
+      async readImageRequest(ref) {
+        account = 'b'
+        return { data: new Uint8Array([1]), mediaType: ref.mediaType, bytes: 1, width: 10, height: 10 }
+      },
+    }),
+  })
+  await assert.rejects(collectChunks(adapter, streamOptions({
+    model: 'img',
+    messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'x', mediaType: 'image/png', bytes: 1, width: 10, height: 10 } }] }],
+  })), /connection changed/)
+  assert.equal(seen.length, 0)
+})
+
 test('live runtime endpoint overrides the static baseUrl/apiKey per request', async () => {
   const seen: SeenCall[] = []
   const adapter = testAdapter(textCatalog, {
