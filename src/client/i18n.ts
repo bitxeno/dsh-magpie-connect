@@ -394,7 +394,7 @@ export const ZH: Record<MessageKey, string> = {
   statusOff: '已关闭',
   statusUnavailable: '不可用',
   statusUnset: '未配置',
-  webKeyHint: '可选；界面增强 API 需要设置，可以从 magpie 配置文件或启动 log 中获取。',
+  webKeyHint: '可选；界面增强 API 需要设置，可以从 magpie 配置文件或执行 magpie web link 命令获取。',
   webKeySave: '保存 Web Key',
   webKeySaved: '已保存——路由详情与 logo 已启用。',
   composerIconNeedsWebKey: '请先在上方保存 Magpie Web Key，才能启用路由图标。',
